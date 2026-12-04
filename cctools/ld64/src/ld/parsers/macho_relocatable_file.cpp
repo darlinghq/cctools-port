@@ -7133,9 +7133,8 @@ bool Section<A>::addRelocFixup_powerpc(class Parser<A>& parser,
 				// this is from -mlong-branch codegen.  We ignore the jump island and make reference to the real target
 				if ( nextReloc->r_type() != PPC_RELOC_PAIR )
 					throw "PPC_RELOC_JBSR missing following pair";
-				if ( !parser._hasLongBranchStubs )
-					warning("object file compiled with -mlong-branch which is no longer needed. "
-							"To remove this warning, recompile without -mlong-branch: %s", parser._path);
+				// cctools-port: no warning here, crt1.o and friends from the Mac OS X 10.4 SDK
+				// are built with -mlong-branch, so every link would warn otherwise.
 				parser._hasLongBranchStubs = true;
 				result = true;
 				if ( reloc->r_extern() ) {
