@@ -71,6 +71,12 @@ char **envp)
 	if(p != NULL)
 	    p[1] = '\0';
 	/*
+	 * cctools-port: if the assemblers are not found at the configured
+	 * location (e.g. the toolchain was relocated), look for them relative
+	 * to this driver: <bindir>/../libexec/as/<arch>/as
+	 */
+	LOCALLIB = makestr(prefix, "../libexec/as/", NULL);
+	/*
 	 * Process the assembler flags exactly like the assembler would (except
 	 * let the assembler complain about multiple flags, bad combinations of
 	 * flags, unknown single letter flags and the like).  The main thing
