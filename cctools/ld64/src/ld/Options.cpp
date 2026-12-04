@@ -810,6 +810,12 @@ void Options::selectFallbackArch(const char *arch)
 			fFallbackArchitecture    = CPU_TYPE_X86_64;
 			fFallbackSubArchitecture = CPU_SUBTYPE_X86_ALL;
 		}
+		// cctools-port: -arch ppc750/ppc7400/ppc7450/ppc970 may use the generic ppc slice of
+		// fat files (e.g. crt1.o and libSystem from the Mac OS X 10.4 SDK only have "ppc")
+		if ( (fArchitecture == CPU_TYPE_POWERPC) && (fSubArchitecture != CPU_SUBTYPE_POWERPC_ALL) ) {
+			fFallbackArchitecture    = CPU_TYPE_POWERPC;
+			fFallbackSubArchitecture = CPU_SUBTYPE_POWERPC_ALL;
+		}
 	}
 }
 
