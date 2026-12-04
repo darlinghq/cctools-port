@@ -572,6 +572,8 @@ template <> uint8_t Parser<x86>::loadCommandSizeMask()		{ return 0x03; }
 template <> uint8_t Parser<x86_64>::loadCommandSizeMask()	{ return 0x07; }
 template <> uint8_t Parser<arm>::loadCommandSizeMask()		{ return 0x03; }
 template <> uint8_t Parser<arm64>::loadCommandSizeMask()	{ return 0x07; }
+template <> uint8_t Parser<ppc>::loadCommandSizeMask()		{ return 0x03; }
+template <> uint8_t Parser<ppc64>::loadCommandSizeMask()	{ return 0x07; }
 
 template <typename A>
 ld::Platform Parser<A>::findPlatform(const macho_header<P>* header, uint64_t fileLength, uint32_t* minOsVers)
@@ -726,6 +728,82 @@ bool Parser<arm64>::validFile(const uint8_t* fileContent, bool executableOrDylib
 }
 
 
+template <>
+bool Parser<ppc>::validFile(const uint8_t* fileContent, bool executableOrDyliborBundle, bool subTypeMustMatch, uint32_t subType)
+{
+	const auto* header = reinterpret_cast<const macho_header<P>*>(fileContent);
+	if ( header->magic() != MH_MAGIC )
+		return false;
+	if ( header->cputype() != CPU_TYPE_POWERPC )
+		return false;
+	switch ( header->filetype() ) {
+		case MH_DYLIB:
+		case MH_DYLIB_STUB:
+			return true;
+		case MH_BUNDLE:
+			if ( executableOrDyliborBundle )
+				return true;
+			else
+				throw "can't link with bundle (MH_BUNDLE) only dylibs (MH_DYLIB)";
+		case MH_EXECUTE:
+			if ( executableOrDyliborBundle )
+				return true;
+			else
+				throw "can't link with a main executable";
+		default:
+			return false;
+	}
+}
+
+template <>
+const char* Parser<ppc>::fileKind(const uint8_t* fileContent)
+{
+	const auto* header = reinterpret_cast<const macho_header<P>*>(fileContent);
+	if ( header->magic() != MH_MAGIC )
+		return nullptr;
+	if ( header->cputype() != CPU_TYPE_POWERPC )
+		return nullptr;
+	return "ppc";
+}
+
+template <>
+bool Parser<ppc64>::validFile(const uint8_t* fileContent, bool executableOrDyliborBundle, bool subTypeMustMatch, uint32_t subType)
+{
+	const auto* header = reinterpret_cast<const macho_header<P>*>(fileContent);
+	if ( header->magic() != MH_MAGIC_64 )
+		return false;
+	if ( header->cputype() != CPU_TYPE_POWERPC64 )
+		return false;
+	switch ( header->filetype() ) {
+		case MH_DYLIB:
+		case MH_DYLIB_STUB:
+			return true;
+		case MH_BUNDLE:
+			if ( executableOrDyliborBundle )
+				return true;
+			else
+				throw "can't link with bundle (MH_BUNDLE) only dylibs (MH_DYLIB)";
+		case MH_EXECUTE:
+			if ( executableOrDyliborBundle )
+				return true;
+			else
+				throw "can't link with a main executable";
+		default:
+			return false;
+	}
+}
+
+template <>
+const char* Parser<ppc64>::fileKind(const uint8_t* fileContent)
+{
+	const auto* header = reinterpret_cast<const macho_header<P>*>(fileContent);
+	if ( header->magic() != MH_MAGIC_64 )
+		return nullptr;
+	if ( header->cputype() != CPU_TYPE_POWERPC64 )
+		return nullptr;
+	return "ppc64";
+}
+
 bool isDylibFile(const uint8_t* fileContent, uint64_t fileLength, cpu_type_t* result, cpu_subtype_t* subResult, ld::Platform* platform, uint32_t* minOsVers)
 {
 	if ( Parser<x86_64>::validFile(fileContent, false) ) {
@@ -754,6 +832,20 @@ bool isDylibFile(const uint8_t* fileContent, uint64_t fileLength, cpu_type_t* re
 		const auto* header = reinterpret_cast<const macho_header<Pointer64<LittleEndian>>*>(fileContent);
 		*subResult = header->cpusubtype();
 		*platform = Parser<arm64>::findPlatform(header, fileLength, minOsVers);
+		return true;
+	}
+	if ( Parser<ppc>::validFile(fileContent, false) ) {
+		*result = CPU_TYPE_POWERPC;
+		const auto* header = reinterpret_cast<const macho_header<Pointer32<BigEndian>>*>(fileContent);
+		*subResult = header->cpusubtype();
+		*platform = Parser<ppc>::findPlatform(header, fileLength, minOsVers);
+		return true;
+	}
+	if ( Parser<ppc64>::validFile(fileContent, false) ) {
+		*result = CPU_TYPE_POWERPC64;
+		const auto* header = reinterpret_cast<const macho_header<Pointer64<BigEndian>>*>(fileContent);
+		*subResult = header->cpusubtype();
+		*platform = Parser<ppc64>::findPlatform(header, fileLength, minOsVers);
 		return true;
 	}
 	return false;
@@ -830,6 +922,12 @@ const char* archName(const uint8_t* fileContent)
 		return Parser<arm64>::fileKind(fileContent);
 	}
 #endif
+	if ( Parser<ppc>::validFile(fileContent, true) ) {
+		return Parser<ppc>::fileKind(fileContent);
+	}
+	if ( Parser<ppc64>::validFile(fileContent, true) ) {
+		return Parser<ppc64>::fileKind(fileContent);
+	}
 	return nullptr;
 }
 
@@ -865,6 +963,14 @@ static ld::dylib::File* parseAsArchitecture(const uint8_t* fileContent, uint64_t
 				return Parser<arm64>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
 				break;
 #endif
+		case CPU_TYPE_POWERPC:
+			if ( Parser<ppc>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
+				return Parser<ppc>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
+			break;
+		case CPU_TYPE_POWERPC64:
+			if ( Parser<ppc64>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
+				return Parser<ppc64>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
+			break;
 	}
 	return nullptr;
 }

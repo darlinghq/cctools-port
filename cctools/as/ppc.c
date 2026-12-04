@@ -771,6 +771,18 @@ char *op)
 	    }
 	}
 
+	/*
+	 * cctools-port: lwarx/ldarx accept an optional EH operand because
+	 * modern GCC always emits one, but the EH hint only exists in
+	 * Power ISA 2.05 and later.  On the processors used in PowerPC Macs
+	 * (G3, G4, G5) this bit is reserved, so only EH == 0 is accepted.
+	 */
+	if(((insn.opcode & 0xfc0007fe) == 0x7c000028 ||   /* lwarx */
+	    (insn.opcode & 0xfc0007fe) == 0x7c0000a8) &&  /* ldarx */
+	   (insn.opcode & 1) != 0)
+	    as_bad("EH hint of 1 is not supported by PowerPC processors used "
+		   "in Macs (G3, G4, G5)");
+
 #ifndef ALLOW_INVALID_FORMS
 	/*
 	 * Check for invalid forms of instructions.  For the following

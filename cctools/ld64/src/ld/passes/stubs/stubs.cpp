@@ -90,6 +90,7 @@ private:
 #include "stub_x86_classic.hpp"
 #include "stub_arm.hpp"
 #include "stub_arm_classic.hpp"
+#include "stub_ppc_classic.hpp"
 #if SUPPORT_ARCH_arm64
 #include "stub_arm64.hpp"
 #endif
@@ -123,6 +124,7 @@ const ld::Atom* Pass::stubableFixup(const ld::Fixup* fixup, ld::Internal& state)
 	if ( fixup->binding == ld::Fixup::bindingsIndirectlyBound ) {
 		const ld::Atom* target = state.indirectBindingTable[fixup->u.bindingIndex];
 		switch ( fixup->kind ) {
+			case ld::Fixup::kindStoreTargetAddressPPCBranch24:
 			case ld::Fixup::kindStoreTargetAddressX86BranchPCRel32:
 			case ld::Fixup::kindStoreTargetAddressARMBranch24:
 			case ld::Fixup::kindStoreTargetAddressThumbBranch22:
@@ -159,6 +161,29 @@ const ld::Atom* Pass::stubableFixup(const ld::Fixup* fixup, ld::Internal& state)
 					}
 				}
 				break;
+			case ld::Fixup::kindSetTargetAddress:
+				// PowerPC non-PIC code (e.g. -mlong-branch code in crt1.o from the 10.4 SDK)
+				// can materialize the address of a function in a dylib using ha16/lo16 pairs.
+				// That address must be the address of a stub.
+				if ( (_architecture == CPU_TYPE_POWERPC) && (target != NULL)
+					&& (target->definition() == ld::Atom::definitionProxy) ) {
+					for (const ld::Fixup* f = fixup; ; ++f) {
+						switch ( f->kind ) {
+							case ld::Fixup::kindStorePPCAbsLow14:
+							case ld::Fixup::kindStorePPCAbsLow16:
+							case ld::Fixup::kindStorePPCAbsHigh16AddLow:
+							case ld::Fixup::kindStorePPCAbsHigh16:
+								return target;
+							default:
+								break;
+						}
+						if ( f->lastInCluster() )
+							break;
+					}
+				}
+				if ( (target != NULL) && (target->contentType() == ld::Atom::typeResolver) )
+					return target;
+				break;
 			default:
 				if ( (target != NULL) && (target->contentType() == ld::Atom::typeResolver) ) {
 					// any pointer to a resolver needs to change to pointer to stub
@@ -194,6 +219,15 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 	}
 
 	switch ( _architecture ) {
+		case CPU_TYPE_POWERPC:
+			if ( _pic )
+				return new ld::passes::stubs::ppc::classic::StubPICAtom(*this, target, forLazyDylib, false, weakImport);
+			else
+				return new ld::passes::stubs::ppc::classic::StubNoPICAtom(*this, target, forLazyDylib, false, weakImport);
+			break;
+		case CPU_TYPE_POWERPC64:
+			return new ld::passes::stubs::ppc::classic::StubPICAtom(*this, target, forLazyDylib, true, weakImport);
+			break;
 #if SUPPORT_ARCH_i386
 		case CPU_TYPE_I386:
 			if ( usingCompressedLINKEDIT() && !forLazyDylib && _options.noLazyBinding() && !stubToResolver )
@@ -380,6 +414,8 @@ void Pass::process(ld::Internal& state)
 				if ( !_options.makeCompressedDyldInfo() && !_options.makeChainedFixups() ) {
 					if ( _options.architecture() == CPU_TYPE_ARM )
 						throwf("resolver functions (%s) can only be used when targeting iOS 4.2 or later", atom->name());
+					else if ( _options.architecture() == CPU_TYPE_POWERPC )
+						throwf("resolver functions (%s) not supported for PowerPC", atom->name());
 					else
 						throwf("resolver functions (%s) can only be used when targeting Mac OS X 10.6 or later", atom->name());
 				}

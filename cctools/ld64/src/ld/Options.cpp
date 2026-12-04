@@ -810,11 +810,31 @@ void Options::selectFallbackArch(const char *arch)
 			fFallbackArchitecture    = CPU_TYPE_X86_64;
 			fFallbackSubArchitecture = CPU_SUBTYPE_X86_ALL;
 		}
+		// cctools-port: -arch ppc750/ppc7400/ppc7450/ppc970 may use the generic ppc slice of
+		// fat files (e.g. crt1.o and libSystem from the Mac OS X 10.4 SDK only have "ppc")
+		if ( (fArchitecture == CPU_TYPE_POWERPC) && (fSubArchitecture != CPU_SUBTYPE_POWERPC_ALL) ) {
+			fFallbackArchitecture    = CPU_TYPE_POWERPC;
+			fFallbackSubArchitecture = CPU_SUBTYPE_POWERPC_ALL;
+		}
 	}
 }
 
 void Options::parseArch(const char* arch)
 {
+	// ld64-port start
+	if ( strcmp(arch, "powerpc") == 0 )
+		arch = "ppc";
+	else if ( strcmp(arch, "powerpc750") == 0 )
+		arch = "ppc750";
+	else if ( strcmp(arch, "powerpc7400") == 0 )
+		arch = "ppc7400";
+	else if ( strcmp(arch, "powerpc7450") == 0 )
+		arch = "ppc7450";
+	else if ( strcmp(arch, "powerpc970") == 0 )
+		arch = "ppc970";
+	else if ( strcmp(arch, "powerpc64") == 0 )
+		arch = "ppc64";
+	// ld64-port end
 	if ( arch == NULL )
 		throw "-arch must be followed by an architecture string";
 	for (const ArchInfo* t=archInfoArray; t->archName != NULL; ++t) {
@@ -1964,9 +1984,15 @@ void Options::parseOrderFile(const char* path, bool cstring)
 				}
 				// if there is an architecture prefix, only use this symbol it if matches current arch
 				if ( strncmp(symbolStart, "ppc:", 4) == 0 ) {
+					if ( fArchitecture == CPU_TYPE_POWERPC )
+						symbolStart = &symbolStart[4];
+					else
 					symbolStart = NULL;
 				}
 				else if ( strncmp(symbolStart, "ppc64:", 6) == 0 ) {
+					if ( fArchitecture == CPU_TYPE_POWERPC64 )
+						symbolStart = &symbolStart[6];
+					else
 					symbolStart = NULL;
 				}
 				else if ( strncmp(symbolStart, "i386:", 5) == 0 ) {
@@ -4727,6 +4753,7 @@ void Options::reconfigureDefaults()
 				fKextsUseStubs = !fAllowTextRelocs;
 				fUndefinedTreatment = kUndefinedDynamicLookup;
 				break;
+			case CPU_TYPE_POWERPC:
 			case CPU_TYPE_I386:
 				// use .o files
 				fOutputKind = kObjectFile;
@@ -4741,9 +4768,11 @@ void Options::reconfigureDefaults()
 
 	// set too-large size
 	switch ( fArchitecture ) {
+		case CPU_TYPE_POWERPC:
 		case CPU_TYPE_I386:
 			fMaxAddress = 0xFFFFFFFF;
 			break;
+		case CPU_TYPE_POWERPC64:
 		case CPU_TYPE_X86_64:
 			break;
 		case CPU_TYPE_ARM:
@@ -4938,6 +4967,11 @@ void Options::reconfigureDefaults()
 				fRemoveDwarfUnwindIfCompactExists = false;
 			}
 			break;
+		case CPU_TYPE_POWERPC:
+		case CPU_TYPE_POWERPC64:
+			fAddCompactUnwindEncoding = false;
+			fRemoveDwarfUnwindIfCompactExists = false;
+			break;
 		case 0:
 			// if -arch is missing, assume we don't want compact unwind info
 			fAddCompactUnwindEncoding = false;
@@ -5024,6 +5058,10 @@ void Options::reconfigureDefaults()
 			fEnforceDylibSubtypesMatch = false;
 			break;
 		case CPU_TYPE_I386:
+			fEnforceDylibSubtypesMatch = false;
+			break;
+		case CPU_TYPE_POWERPC:
+		case CPU_TYPE_POWERPC64:
 			fEnforceDylibSubtypesMatch = false;
 			break;
 	}
@@ -5700,10 +5738,12 @@ void Options::checkIllegalOptionCombinations()
 	if ( fStackAddr != 0 ) {
 		switch (fArchitecture) {
 			case CPU_TYPE_I386:
+			case CPU_TYPE_POWERPC:
             case CPU_TYPE_ARM:
 				if ( fStackAddr > 0xFFFFFFFF )
 					throw "-stack_addr must be < 4G for 32-bit processes";
 				break;
+			case CPU_TYPE_POWERPC64:
 			case CPU_TYPE_X86_64:
 			case CPU_TYPE_ARM64:
 				break;
@@ -5717,6 +5757,7 @@ void Options::checkIllegalOptionCombinations()
 	// check -stack_size
 	if ( fStackSize != 0 ) {
 		switch (fArchitecture) {
+			case CPU_TYPE_POWERPC:
 			case CPU_TYPE_I386:
 				if ( platforms().contains(ld::Platform::macOS) ) {
 					if ( fStackSize > 0xFFFFFFFF )
@@ -5741,6 +5782,7 @@ void Options::checkIllegalOptionCombinations()
                 if ( fStackAddr > 0x20000000)
                     throw "-stack_addr must be < 0x20000000 for arm";
 				break;
+			case CPU_TYPE_POWERPC64:
 			case CPU_TYPE_X86_64:
 				if ( platforms().contains(ld::Platform::macOS) ) {
 					if ( fStackSize > 0x10000000000 )
@@ -5871,6 +5913,7 @@ void Options::checkIllegalOptionCombinations()
 			if ( fObjCABIVersion2Override )
 				alterObjC1ClassNamesToObjC2 = true;
 			break;
+		case CPU_TYPE_POWERPC64:
 		case CPU_TYPE_X86_64:
 		case CPU_TYPE_ARM:
 		case CPU_TYPE_ARM64:
@@ -5966,9 +6009,17 @@ void Options::checkIllegalOptionCombinations()
 		// zero page size not specified on command line, set default
 		switch (fArchitecture) {
 			case CPU_TYPE_I386:
+			case CPU_TYPE_POWERPC:
 			case CPU_TYPE_ARM:
 				// first 4KB for 32-bit architectures
 				fZeroPageSize = 0x1000;
+				break;
+			case CPU_TYPE_POWERPC64:
+				// first 4GB for ppc64 on 10.5
+				if ( platforms().minOS(ld::mac10_5) )
+					fZeroPageSize = 0x100000000ULL;
+				else
+					fZeroPageSize = 0x1000;	// 10.4 dyld may not be able to handle >4GB zero page
 				break;
 			case CPU_TYPE_ARM64:
 			case CPU_TYPE_X86_64:
