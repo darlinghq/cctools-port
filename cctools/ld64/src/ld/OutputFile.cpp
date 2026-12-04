@@ -5384,6 +5384,10 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 					// ok to ignore pc-rel references within a weak function to itself
 					return;
 				}
+				// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
+				// (bl, pic-base differences), so this would warn for virtually every C++ program.
+				if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+					return;
 				// Have direct reference to weak-global.  This should be an indrect reference
 				const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
 				// ld64-port: [OSXCROSS] Silence 'operator new[]' warning when linking GCC libsdtc++ statically
@@ -5422,6 +5426,10 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 				// ok for __eh_frame and __uwind_info to use pointer diffs to global weak symbols
 				return;
 			}
+			// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
+			// (bl, pic-base differences), so this would warn for virtually every C++ program.
+			if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+				return;
 			// Have direct reference to weak-global.  This should be an indrect reference
 			const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
 			warning("direct access in function '%s' from file '%s' to global weak symbol '%s' from file '%s' means the weak symbol cannot be overridden at runtime. "
@@ -5670,6 +5678,10 @@ void OutputFile::addChainedFixupLocation(ld::Internal& state, ld::Internal::Fina
 					// ok to ignore pc-rel references within a weak function to itself
 					return;
 				}
+				// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
+				// (bl, pic-base differences), so this would warn for virtually every C++ program.
+				if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+					return;
 				// Have direct reference to weak-global.  This should be an indrect reference
 				const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
 				warning("direct access in function '%s' from file '%s' to global weak symbol '%s' from file '%s' means the weak symbol cannot be overridden at runtime. "
@@ -5699,6 +5711,10 @@ void OutputFile::addChainedFixupLocation(ld::Internal& state, ld::Internal::Fina
 				// ok for __eh_frame and __uwind_info to use pointer diffs to global weak symbols
 				return;
 			}
+			// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
+			// (bl, pic-base differences), so this would warn for virtually every C++ program.
+			if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+				return;
 			// Have direct reference to weak-global.  This should be an indrect reference
 			const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
 			warning("direct access in function '%s' from file '%s' to global weak symbol '%s' from file '%s' means the weak symbol cannot be overridden at runtime. "
@@ -5737,6 +5753,10 @@ void OutputFile::addThreadedRebaseInfo(ld::Internal& state,  ld::Internal::Final
 					// ok to ignore pc-rel references within a weak function to itself
 					return;
 				}
+				// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
+				// (bl, pic-base differences), so this would warn for virtually every C++ program.
+				if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+					return;
 				// Have direct reference to weak-global.  This should be an indrect reference
 				const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
 				warning("direct access in function '%s' from file '%s' to global weak symbol '%s' from file '%s' means the weak symbol cannot be overridden at runtime. "
@@ -5766,6 +5786,10 @@ void OutputFile::addThreadedRebaseInfo(ld::Internal& state,  ld::Internal::Final
 				// ok for __eh_frame and __uwind_info to use pointer diffs to global weak symbols
 				return;
 			}
+			// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
+			// (bl, pic-base differences), so this would warn for virtually every C++ program.
+			if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+				return;
 			// Have direct reference to weak-global.  This should be an indrect reference
 			const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
 			warning("direct access in function '%s' from file '%s' to global weak symbol '%s' from file '%s' means the weak symbol cannot be overridden at runtime. "
@@ -5863,6 +5887,10 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 				// ok for __eh_frame and __uwind_info to use pointer diffs to global weak symbols
 				return;
 			}
+			// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
+			// (bl, pic-base differences), so this would warn for virtually every C++ program.
+			if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+				return;
 			// Have direct reference to weak-global.  This should be an indrect reference
 			const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
 			warning("direct access in function '%s' from file '%s' to global weak symbol '%s' from file '%s' means the weak symbol cannot be overridden at runtime. "
