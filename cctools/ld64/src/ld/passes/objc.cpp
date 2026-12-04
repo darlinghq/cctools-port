@@ -1782,6 +1782,12 @@ void doPass(const Options& opts, ld::Internal& state)
 			doPass<arm64, true>(opts, state);
 			break;
 #endif
+		case CPU_TYPE_POWERPC:
+			doPass<ppc, false>(opts, state);
+			break;
+		case CPU_TYPE_POWERPC64:
+			doPass<ppc64, true>(opts, state);
+			break;
 		default:
 			assert(0 && "unknown objc arch");
 	}

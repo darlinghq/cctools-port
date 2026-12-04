@@ -649,12 +649,17 @@ struct Fixup
 					kindStoreARM64TLVPLoadNowLeaPage21, kindStoreARM64TLVPLoadNowLeaPageOff12,
 					kindStoreARM64PointerToGOT, kindStoreARM64PCRelToGOT,
 #endif
+					// PowerPC specific store kinds
+					kindStorePPCBranch24, kindStorePPCBranch14,
+					kindStorePPCPicLow14, kindStorePPCPicLow16, kindStorePPCPicHigh16AddLow,
+					kindStorePPCAbsLow14, kindStorePPCAbsLow16, kindStorePPCAbsHigh16AddLow, kindStorePPCAbsHigh16,
 					// dtrace probes
 					kindDtraceExtra,
 					kindStoreX86DtraceCallSiteNop, kindStoreX86DtraceIsEnableSiteClear,
 					kindStoreARMDtraceCallSiteNop, kindStoreARMDtraceIsEnableSiteClear,
 					kindStoreARM64DtraceCallSiteNop, kindStoreARM64DtraceIsEnableSiteClear,
 					kindStoreThumbDtraceCallSiteNop, kindStoreThumbDtraceIsEnableSiteClear,
+					kindStorePPCDtraceCallSiteNop, kindStorePPCDtraceIsEnableSiteClear,
 					// lazy binding
 					kindLazyTarget, kindSetLazyOffset,
 					// islands
@@ -698,6 +703,8 @@ struct Fixup
 					kindStoreTargetAddressARM64TLVPLoadNowLeaPage21,	// kindSetTargetAddress + kindStoreARM64TLVPLoadNowLeaPage21
 					kindStoreTargetAddressARM64TLVPLoadNowLeaPageOff12,	// kindSetTargetAddress + kindStoreARM64TLVPLoadNowLeaPageOff12
 #endif
+					// PowerPC value calculation and store combinations
+					kindStoreTargetAddressPPCBranch24,		// kindSetTargetAddress + kindStorePPCBranch24
 #if SUPPORT_ARCH_arm64e
 					kindStoreLittleEndianAuth64,
 					kindStoreTargetAddressLittleEndianAuth64,	// kindSetTargetAddress + kindStoreLittleEndianAuth64
@@ -896,6 +903,7 @@ struct Fixup
 			case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadNowLeaPage21:
 			case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadNowLeaPageOff12:
 #endif
+			case ld::Fixup::kindStoreTargetAddressPPCBranch24:
 				return true;
 			case ld::Fixup::kindStoreX86DtraceCallSiteNop:
 			case ld::Fixup::kindStoreX86DtraceIsEnableSiteClear:
@@ -905,6 +913,8 @@ struct Fixup
 			case ld::Fixup::kindStoreARM64DtraceIsEnableSiteClear:
 			case ld::Fixup::kindStoreThumbDtraceCallSiteNop:
 			case ld::Fixup::kindStoreThumbDtraceIsEnableSiteClear:
+			case ld::Fixup::kindStorePPCDtraceCallSiteNop:
+			case ld::Fixup::kindStorePPCDtraceIsEnableSiteClear:
 				return isObjectFile;
 			default:
 				break;
@@ -930,6 +940,11 @@ struct Fixup
 			case ld::Fixup::kindStoreARMBranch24:
 			case ld::Fixup::kindStoreThumbBranch22:
 			case ld::Fixup::kindStoreARMLoad12:
+			case ld::Fixup::kindStorePPCBranch24:
+			case ld::Fixup::kindStorePPCBranch14:
+			case ld::Fixup::kindStorePPCPicLow14:
+			case ld::Fixup::kindStorePPCPicLow16:
+			case ld::Fixup::kindStorePPCPicHigh16AddLow:
 			case ld::Fixup::kindStoreTargetAddressX86PCRel32:
 			case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoad:
 			case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoadNowLEA:
@@ -961,6 +976,7 @@ struct Fixup
 			case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadNowLeaPage21:
 			case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadNowLeaPageOff12:
 #endif
+			case ld::Fixup::kindStoreTargetAddressPPCBranch24:
 				return true;
 			case ld::Fixup::kindStoreTargetAddressX86BranchPCRel32:
 #if SUPPORT_ARCH_arm64
