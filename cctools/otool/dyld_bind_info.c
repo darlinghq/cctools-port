@@ -1,3 +1,9 @@
+#ifndef __APPLE__
+/* cctools-port: <mach-o/loader.h> no longer pulls these in on non-Apple hosts */
+#include <mach/machine.h>
+#include <mach/vm_prot.h>
+#include <libkern/OSByteOrder.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
