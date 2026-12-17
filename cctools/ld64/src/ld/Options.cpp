@@ -34,6 +34,10 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <string.h>
+#if defined(__linux__)
+#include <limits.h>
+#include <unistd.h>
+#endif
 #ifndef __ANDROID__ // ld64-port
 #include <spawn.h>
 #endif
@@ -4179,6 +4183,29 @@ bool Options::shouldUseBuildVersion(ld::Platform plat, uint32_t minOSvers) const
 	return (minOSvers >= platformInfo(plat).firstOsVersionUsingBuildVersionLC);
 }
 
+#if defined(__linux__)
+static std::string installedDarlingSysroot()
+{
+	// The installed ELF linker sees Linux paths. Use its actual installation
+	// prefix so standard Darwin searches can find the adjacent guest runtime.
+	static const std::string suffix = "/Library/Developer/DarlingCLT/usr/bin/ld";
+	char executable[PATH_MAX];
+	const ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable));
+	if ( length <= 0 || static_cast<size_t>(length) >= sizeof(executable) )
+		return {};
+
+	const std::string path(executable, length);
+	if ( path.size() <= suffix.size() ||
+	     path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0 )
+		return {};
+
+	const std::string root = path.substr(0, path.size() - suffix.size());
+	if ( access((root + "/usr/lib/libSystem.dylib").c_str(), R_OK) != 0 )
+		return {};
+	return root;
+}
+#endif
+
 //
 // -syslibroot <path> is used for SDK support.
 // The rule is that all search paths (both explicit and default) are
@@ -4337,6 +4364,14 @@ void Options::buildSearchPaths(int argc, const char* argv[])
 		frameworkPaths.push_back("/System/Library/Frameworks/");
 		// <rdar://problem/5433882> remove /Network/Library/Frameworks from default search path
 	}
+
+#if defined(__linux__)
+	if ( addStandardLibraryDirectories && fSDKPaths.empty() ) {
+		static const std::string defaultRoot = installedDarlingSysroot();
+		if ( !defaultRoot.empty() )
+			fSDKPaths.push_back(defaultRoot.c_str());
+	}
+#endif
 
 	// <rdar://problem/5829579> Support for configure based hacks 
 	// if last -syslibroot is /, then ignore all syslibroots
