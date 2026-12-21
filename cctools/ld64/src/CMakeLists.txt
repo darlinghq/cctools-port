@@ -29,7 +29,11 @@ add_definitions(-U__APPLE__
 	-Du_short=uint16_t)
 
 if(NOT (ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android"))
-	add_definitions(-DHAVE_EXECINFO_H=1)
+	include(CheckIncludeFile)
+	check_include_file(execinfo.h HAVE_EXECINFO_H)
+	if(HAVE_EXECINFO_H)
+		add_definitions(-DHAVE_EXECINFO_H=1)
+	endif()
 endif()
 
 # i386 has a different CPU type/subtype, but Darling only supports x86_64
