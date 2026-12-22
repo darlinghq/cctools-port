@@ -665,7 +665,7 @@ template <typename A>
 void Category<A>::setInstanceMethods(ld::Internal& state, const ld::Atom*& categoryAtom, const ld::Atom* methodListAtom, bool useAuthPtrs, bool& categoryIsNowOverlay, std::set<const ld::Atom*>& deadAtoms)
 {
 	// if the base class does not already have a method list, we need to create an overlay
-	bool needAuthPtrToMethodList = useAuthPtrs && (strcmp(methodListAtom->section().sectionName(), "__objc_methlist") == 0);
+	bool needAuthPtrToMethodList = useAuthPtrs;
 	bool isAuthPtr;
 	if ( (getInstanceMethods(state, categoryAtom, &isAuthPtr) == NULL) || (isAuthPtr != needAuthPtrToMethodList) ) {
 		deadAtoms.insert(categoryAtom);
@@ -683,7 +683,7 @@ template <typename A>
 void Category<A>::setClassMethods(ld::Internal& state, const ld::Atom*& categoryAtom, const ld::Atom* methodListAtom, bool useAuthPtrs, bool& categoryIsNowOverlay, std::set<const ld::Atom*>& deadAtoms)
 {
 	// if the base class does not already have a method list, we need to create an overlay
-	bool needAuthPtrToMethodList = useAuthPtrs && (strcmp(methodListAtom->section().sectionName(), "__objc_methlist") == 0);
+	bool needAuthPtrToMethodList = useAuthPtrs;
 	bool isAuthPtr;
 	if ( (getClassMethods(state, categoryAtom, &isAuthPtr) == NULL) || (isAuthPtr != needAuthPtrToMethodList) ) {
 		if ( categoryIsNowOverlay ) {
@@ -936,7 +936,7 @@ void Class<A>::setInstanceMethodList(ld::Internal& state, const ld::Atom* classA
 									 const ld::Atom* methodListAtom, bool useAuthPtrs, std::set<const ld::Atom*>& deadAtoms)
 {
 	// if the base class does not already have a method list, we need to create an overlay
-	bool needAuthPtrToMethodList = useAuthPtrs && (strcmp(methodListAtom->section().sectionName(), "__objc_methlist") == 0);
+	bool needAuthPtrToMethodList = useAuthPtrs;
 	bool isAuthPtr;
 	if ( (getInstanceMethodList(state, classAtom, &isAuthPtr) == NULL) || (isAuthPtr != needAuthPtrToMethodList) ) {
 		const ld::Atom* oldROAtom = getROData(state, classAtom);
