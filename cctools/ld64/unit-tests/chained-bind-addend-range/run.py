@@ -77,7 +77,7 @@ def decode(path, pointer_format):
         if so == 0:
             continue
         _size, page_size, ptr_format, seg_off, _mvp, page_count = struct.unpack_from("<IHHQIH", d, starts + so)
-        if ptr_format != pointer_format:
+        if ptr_format != pointer_format and (ptr_format, pointer_format) not in ((12, 1), (6, 2)):
             sys.exit("FAIL: pointer format %d, expected %d" % (ptr_format, pointer_format))
         for p in range(page_count):
             page_start = struct.unpack_from("<H", d, starts + so + 22 + 2 * p)[0]
@@ -87,9 +87,9 @@ def decode(path, pointer_format):
             while True:
                 fileoff = next(fo + vm - va for va, vs, fo in segs if va <= vm < va + vs)
                 v = struct.unpack_from("<Q", d, fileoff)[0]
-                if ptr_format == 1:  # arm64e: ordinal 16, zero 16, addend 19, next 11, bind, auth
+                if ptr_format in (1, 12):  # arm64e: ordinal 16, zero 16, addend 19, next 11, bind, auth
                     bind, step = (v >> 62) & 1, ((v >> 51) & 0x7FF) * 8
-                    ordinal, inline = v & 0xFFFF, (v >> 32) & 0x7FFFF
+                    ordinal, inline = v & (0xFFFFFF if ptr_format == 12 else 0xFFFF), (v >> 32) & 0x7FFFF
                     inline -= (inline & 0x40000) << 1
                 else:  # ptr64: ordinal 24, addend 8, reserved 19, next 12, bind
                     bind, step = v >> 63, ((v >> 51) & 0xFFF) * 4

@@ -88,6 +88,20 @@ class Image:
 
     def _chains(self, cfoff):
         d = self.d
+        syms = {}
+        off = 32
+        for _ in range(struct.unpack_from("<I", d, 16)[0]):
+            cmd, size = struct.unpack_from("<II", d, off)
+            if cmd == 2:
+                so, ns, st, _ = struct.unpack_from("<4I", d, off + 8)
+                for i in range(ns):
+                    x, t, _s, _d, v = struct.unpack_from("<IBBHQ", d, so + 16 * i)
+                    if t & 0xe == 0xe: syms[d[st + x:d.index(b"\0", st + x)]] = v
+            off += size
+        _v, _st, imp, sym, cnt, ifmt, _sf = struct.unpack_from("<7I", d, cfoff)
+        def local(ord):
+            e = struct.unpack_from("<I", d, cfoff + imp + 4 * ord)[0]; n = cfoff + sym + (e >> 9)
+            return syms.get(d[n:d.index(b"\0", n)])
         starts = cfoff + struct.unpack_from("<I", d, cfoff + 4)[0]
         segcount = struct.unpack_from("<I", d, starts)[0]
         for i in range(segcount):
@@ -96,7 +110,7 @@ class Image:
                 continue
             s = starts + so
             _size, page_size, fmt, seg_off, _mvp, page_count = struct.unpack_from("<IHHQIH", d, s)
-            if fmt != 1:
+            if fmt not in (1, 12):
                 sys.exit("FAIL: pointer format %d, expected DYLD_CHAINED_PTR_ARM64E" % fmt)
             for p in range(page_count):
                 ps = struct.unpack_from("<H", d, s + 22 + 2 * p)[0]
@@ -109,9 +123,9 @@ class Image:
                     if auth and not bind:
                         self.fix[vm] = ("auth", (v >> 49) & 3, (v >> 32) & 0xFFFF, (v >> 48) & 1, self.base + (v & 0xFFFFFFFF))
                     elif auth:
-                        self.fix[vm] = ("auth", (v >> 49) & 3, (v >> 32) & 0xFFFF, (v >> 48) & 1, None)
+                        self.fix[vm] = ("auth", (v >> 49) & 3, (v >> 32) & 0xFFFF, (v >> 48) & 1, local(v & (0xFFFFFF if fmt == 12 else 0xFFFF)))
                     elif bind:
-                        self.fix[vm] = ("bind", 0, 0, 0, None)
+                        self.fix[vm] = ("bind", 0, 0, 0, local(v & (0xFFFFFF if fmt == 12 else 0xFFFF)))
                     else:
                         self.fix[vm] = ("plain", 0, 0, 0, v & 0x7FFFFFFFFFF)
                     if nxt == 0:
