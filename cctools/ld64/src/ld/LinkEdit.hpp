@@ -30,6 +30,8 @@
 #include <errno.h>
 #include <limits.h>
 #include <unistd.h>
+#include <CommonCrypto/CommonDigest.h>
+//#include <CommonCrypto/CommonDigestSPI.h> // ld64-port: commented out
 
 #include <vector>
 #include <unordered_map>
@@ -38,7 +40,11 @@
 #include "ld.hpp"
 #include "Architectures.hpp"
 #include "MachOFileAbstraction.hpp"
-#include "code-sign-blobs/superblob.h"
+#include "libcodedirectory.h"
+
+#ifndef CS_LINKER_SIGNED
+	#define CS_LINKER_SIGNED            0x00020000  /* Automatically signed by the linker */
+#endif
 
 namespace ld {
 namespace tool {
@@ -50,12 +56,7 @@ public:
 	std::vector<uint8_t>& bytes() { return _data; }
 	unsigned long size() const { return _data.size(); }
 	void reserve(unsigned long l) { _data.reserve(l); }
-#ifdef DARLING
-	// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 	const uint8_t* start() const { return _data.data(); }
-#else // !DARLING
-	const uint8_t* start() const { return &_data[0]; }
-#endif // DARLING
 
 	void append_uleb128(uint64_t value) {
 		uint8_t byte;
@@ -110,6 +111,14 @@ public:
 	
 	void append_mem(const void* mem, size_t len) {
 		_data.insert(_data.end(), (uint8_t*)mem, (uint8_t*)mem + len);
+	}
+
+	// adds 'len' bytes to buffer and returns pointer to start of block
+	uint8_t* alloc(size_t len) {
+		size_t start = _data.size();
+		for (size_t i=0; i < len; ++i)
+			_data.push_back(0);
+		return &_data[start];
 	}
 
 	static unsigned int	uleb128_size(uint64_t value) {
@@ -1218,19 +1227,23 @@ void ChainedInfoAtom<A>::encode() const
 	this->_encodedData.bytes().reserve(1024);
 
 	uint16_t format = DYLD_CHAINED_IMPORT;
-	if ( _writer._chainedFixupBinds.hasHugeAddends() )
+	// the compact format (DYLD_CHAINED_IMPORT) can only support up to 8MB or strings or 240 dylibs (0xF1 or greater is considered negative)
+	if ( _writer._chainedFixupBinds.hasHugeSymbolStrings() || (_writer.maxLibOrdinal() > 240) )
+		format = DYLD_CHAINED_IMPORT_ADDEND64;
+	else if ( _writer._chainedFixupBinds.hasHugeAddends() )
 		format = DYLD_CHAINED_IMPORT_ADDEND64;
 	else if ( _writer._chainedFixupBinds.hasLargeAddends() )
 		format = DYLD_CHAINED_IMPORT_ADDEND;
 	dyld_chained_fixups_header header;
 	header.fixups_version = 0;
-	header.starts_offset  = sizeof(dyld_chained_fixups_header);
+	header.starts_offset  = (sizeof(dyld_chained_fixups_header)+7 & -8); // 8-byte align
 	header.imports_offset = 0;	// fixed up later
 	header.symbols_offset = 0;	// fixed up later
 	header.imports_count  = _writer._chainedFixupBinds.count();
 	header.imports_format = format;
 	header.symbols_format = 0;
 	this->_encodedData.append_mem(&header, sizeof(dyld_chained_fixups_header));
+	this->_encodedData.pad_to_size(8);
 	const unsigned segsHeaderOffset = this->_encodedData.size();
 
 	// write starts table
@@ -1241,31 +1254,44 @@ void ChainedInfoAtom<A>::encode() const
 	uint32_t emptyOffset = 0;
 	for (unsigned i=1; i < _writer._chainedFixupSegments.size(); ++i)
 		this->_encodedData.append_mem(&emptyOffset, sizeof(uint32_t)); // fixed up later if segment used
-	unsigned segIndex = 0;
-	uint64_t baseAddress = 0;
+	unsigned segIndex         = 0;
+	uint64_t textStartAddress = 0;
 	uint64_t maxRebaseAddress = 0;
 	for (OutputFile::ChainedFixupSegInfo& segInfo : _writer._chainedFixupSegments) {
-		if ( strcmp(segInfo.name, "__TEXT") == 0 )
-			baseAddress = segInfo.startAddr;
-		else if ( strcmp(segInfo.name, "__LINKEDIT") == 0 )
+		if ( strcmp(segInfo.name, "__TEXT") == 0 ) {
+			textStartAddress = segInfo.startAddr;
+		}
+		else if ( strcmp(segInfo.name, "__LINKEDIT") == 0 ) {
+			uint64_t baseAddress = textStartAddress;
+			if ( (segInfo.pointerFormat == DYLD_CHAINED_PTR_32) && (baseAddress == 0x4000) )
+				baseAddress = 0; // 32-bit main executables have rebase targets that are zero based
 			maxRebaseAddress = (segInfo.startAddr - baseAddress + 0x00100000-1) & -0x00100000; // align to 1MB
+		}
 	}
 	_writer._chainedFixupBinds.setMaxRebase(maxRebaseAddress);
 	for (OutputFile::ChainedFixupSegInfo& segInfo : _writer._chainedFixupSegments) {
 		if ( !segInfo.pages.empty() ) {
 			uint32_t startBytesPerPage = sizeof(uint16_t);
-			if ( segInfo.pointerFormat == DYLD_CHAINED_PTR_32 )
-				startBytesPerPage = 32; // guesstimate 32-bit chains go ~0.5K before needing a new start
+			if ( segInfo.pointerFormat == DYLD_CHAINED_PTR_32 ) {
+				if ( _options.sharedRegionEligible() )
+					startBytesPerPage = 256; // can't reuse non-pointers for dylibs in cache, so alloc worst case space
+				else if ( _options.stealPointersFixupChains() )
+					startBytesPerPage = 40; // guesstimate 32-bit chains go ~0.5K before needing a new start
+				else
+					startBytesPerPage = 256; // if can't steal non-pointers, then allocate worst case
+			}
 			dyld_chained_starts_in_segment aSeg;
-			aSeg.size 			   = sizeof(dyld_chained_starts_in_segment) + segInfo.pages.size()*startBytesPerPage;
+			aSeg.size 			   = offsetof(dyld_chained_starts_in_segment, page_start) + segInfo.pages.size()*startBytesPerPage;
 			aSeg.page_size 		   = segInfo.pageSize;
 			aSeg.pointer_format    = segInfo.pointerFormat;
-			aSeg.segment_offset    = segInfo.startAddr - baseAddress;
-			aSeg.max_valid_pointer = maxRebaseAddress;
+			aSeg.segment_offset    = segInfo.startAddr - textStartAddress;
+			aSeg.max_valid_pointer = (segInfo.pointerFormat == DYLD_CHAINED_PTR_32) ? maxRebaseAddress : 0;
 			aSeg.page_count 	   = segInfo.pages.size();
+			// pad so that dyld_chained_starts_in_segment will be 64-bit aligned
+			this->_encodedData.pad_to_size(8);
 			dyld_chained_starts_in_image* segHeader = (dyld_chained_starts_in_image*)(this->_encodedData.start()+segsHeaderOffset);
 			segHeader->seg_info_offset[segIndex] = this->_encodedData.size() - segsHeaderOffset;
-			this->_encodedData.append_mem(&aSeg, sizeof(dyld_chained_starts_in_segment)-sizeof(uint16_t));
+			this->_encodedData.append_mem(&aSeg, offsetof(dyld_chained_starts_in_segment, page_start) );
 			std::vector<uint16_t> 	segChainOverflows;
 			for (OutputFile::ChainedFixupPageInfo& pageInfo : segInfo.pages) {
 				uint16_t startOffset = pageInfo.fixupOffsets.empty() ? DYLD_CHAINED_PTR_START_NONE : pageInfo.fixupOffsets.front();
@@ -1289,29 +1315,40 @@ void ChainedInfoAtom<A>::encode() const
 	stringPool.push_back('\0');
 	_writer._chainedFixupBinds.forEachBind(^(unsigned int bindOrdinal, const ld::Atom* importAtom, uint64_t addend) {
 		uint32_t libOrdinal;
-		bool isBind = _writer.needsBind(importAtom, nullptr, nullptr, nullptr, &libOrdinal);
+		uint64_t tempAddend = addend;
+		bool isBind = _writer.needsBind(importAtom, false, &tempAddend, nullptr, nullptr, &libOrdinal);
 		assert(isBind);
-		const char*            symName 		= importAtom->name();
+		const char* symName    = importAtom->name();
+		bool 		weakImport = importAtom->weakImported();
+		if ( const ld::dylib::File* fromDylib = (ld::dylib::File*)importAtom->file() ) {
+			// if command line forced symbols from this dylib to be weak
+			if ( fromDylib->forcedWeakLinked() )
+				weakImport = true;
+		}
+		uint32_t nameOffset = stringPool.size();
 		if ( header.imports_format == DYLD_CHAINED_IMPORT ) {
 			dyld_chained_import   anImport;
 			anImport.lib_ordinal = libOrdinal;
-			anImport.weak_import = importAtom->weakImported();
-			anImport.name_offset = stringPool.size();
+			anImport.weak_import = weakImport;
+			anImport.name_offset = nameOffset;
+			assert(anImport.name_offset == nameOffset);
 			imports.push_back(anImport);
 		}
 		else if ( header.imports_format == DYLD_CHAINED_IMPORT_ADDEND ) {
 			dyld_chained_import_addend  anImportA;
 			anImportA.lib_ordinal = libOrdinal;
-			anImportA.weak_import = importAtom->weakImported();
-			anImportA.name_offset = stringPool.size();
+			anImportA.weak_import = weakImport;
+			anImportA.name_offset = nameOffset;
 			anImportA.addend      = addend;
+			assert((uint64_t)anImportA.addend == addend);
+			assert(anImportA.name_offset == nameOffset);
 			importsAddend.push_back(anImportA);
 		}
 		else {
 			dyld_chained_import_addend64  anImportA64;
 			anImportA64.lib_ordinal = libOrdinal;
-			anImportA64.weak_import = importAtom->weakImported();
-			anImportA64.name_offset = stringPool.size();
+			anImportA64.weak_import = weakImport;
+			anImportA64.name_offset = nameOffset;
 			anImportA64.addend      = addend;
 			importsAddend64.push_back(anImportA64);
 		}
@@ -1325,39 +1362,24 @@ void ChainedInfoAtom<A>::encode() const
 			this->_encodedData.pad_to_size(4);
 			chainHeader = (dyld_chained_fixups_header*)(this->_encodedData.start());
 			chainHeader->imports_offset = this->_encodedData.size();
-#ifdef DARLING
-			// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 			this->_encodedData.append_mem(imports.data(), sizeof(dyld_chained_import)*imports.size());
-#else // !DARLING
-			this->_encodedData.append_mem(&imports[0], sizeof(dyld_chained_import)*imports.size());
-#endif // DARLING
 			break;
 		case DYLD_CHAINED_IMPORT_ADDEND:
 			this->_encodedData.pad_to_size(4);
 			chainHeader = (dyld_chained_fixups_header*)(this->_encodedData.start());
 			chainHeader->imports_offset = this->_encodedData.size();
-#ifdef DARLING
-			// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 			this->_encodedData.append_mem(importsAddend.data(), sizeof(dyld_chained_import_addend)*importsAddend.size());
-#else // !DARLING
-			this->_encodedData.append_mem(&importsAddend[0], sizeof(dyld_chained_import_addend)*importsAddend.size());
-#endif // DARLING
 			break;
 		case DYLD_CHAINED_IMPORT_ADDEND64:
 			this->_encodedData.pad_to_size(8);
 			chainHeader = (dyld_chained_fixups_header*)(this->_encodedData.start());
 			chainHeader->imports_offset = this->_encodedData.size();
-#ifdef DARLING
-			// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 			this->_encodedData.append_mem(importsAddend64.data(), sizeof(dyld_chained_import_addend64)*importsAddend64.size());
-#else // !DARLING
-			this->_encodedData.append_mem(&importsAddend64[0], sizeof(dyld_chained_import_addend64)*importsAddend64.size());
-#endif // DARLING
 			break;
 	}
 	chainHeader = (dyld_chained_fixups_header*)(this->_encodedData.start());
 	chainHeader->symbols_offset = this->_encodedData.size();
-	this->_encodedData.append_mem(&stringPool[0], stringPool.size());
+	this->_encodedData.append_mem(stringPool.data(), stringPool.size());
 
 	// align to pointer size
 	this->_encodedData.pad_to_size(sizeof(pint_t));
@@ -1384,25 +1406,6 @@ private:
 	typedef typename A::P::uint_t				pint_t;
 
 	const ld::Atom*								stubForResolverFunction(const ld::Atom* resolver) const;
-
-	struct TrieEntriesSorter
-	{
-		TrieEntriesSorter(const Options& o) : _options(o) {}
-		
-		 bool operator()(const mach_o::trie::Entry& left, const mach_o::trie::Entry& right)
-		 {
-			unsigned int leftOrder;
-			unsigned int rightOrder;
-			_options.exportedSymbolOrder(left.name, &leftOrder);
-			_options.exportedSymbolOrder(right.name, &rightOrder);
-			if ( leftOrder != rightOrder ) 
-				return (leftOrder < rightOrder);
-			else
-				return (left.address < right.address);
-		 }
-	private:
-		const Options&	_options;
-	};
 	
 	static ld::Section			_s_section;
 };
@@ -1431,28 +1434,36 @@ const ld::Atom* ExportInfoAtom<A>::stubForResolverFunction(const ld::Atom* resol
 template <typename A>
 void ExportInfoAtom<A>::encode() const
 {
-	// make vector of mach_o::trie::Entry for all exported symbols
-	std::vector<const ld::Atom*>& exports = this->_writer._exportedAtoms;
-	uint64_t imageBaseAddress = this->_writer.headerAndLoadCommandsSection->address;
-	std::vector<mach_o::trie::Entry> entries;
-	unsigned int padding = 0;
-	entries.reserve(exports.size());
-	for (std::vector<const ld::Atom*>::const_iterator it = exports.begin(); it != exports.end(); ++it) {
-		const ld::Atom* atom = *it;
-		mach_o::trie::Entry entry;
-		uint64_t flags = (atom->contentType() == ld::Atom::typeTLV) ? EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL : EXPORT_SYMBOL_FLAGS_KIND_REGULAR;
-		uint64_t other = 0;
-		uint64_t address = atom->finalAddress() - imageBaseAddress;
+	uint64_t 							imageBaseAddress = this->_writer.headerAndLoadCommandsSection->address;
+	__block unsigned int				padding          = 0;
+
+
+	std::vector<const ld::Atom*> exportedAtoms;
+	exportedAtoms.reserve(this->_writer._exportedAtoms.size());
+	for (const ld::Atom* atom : this->_writer._exportedAtoms) {
 		if ( atom->definition() == ld::Atom::definitionProxy ) {
-			entry.name = atom->name();
-			entry.flags = flags | EXPORT_SYMBOL_FLAGS_REEXPORT;
-			if ( atom->combine() == ld::Atom::combineByName )
-				entry.flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
-			entry.other = this->_writer.compressedOrdinalForAtom(atom);
-			if ( entry.other == BIND_SPECIAL_DYLIB_SELF ) {
-				warning("not adding explict export for symbol %s because it is already re-exported from dylib %s", entry.name, atom->safeFilePath());
-				continue;
+			if (const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(atom->file()) ) {
+				if ( dylib->_reExported ) {
+					warning("not adding explicit re-export for symbol '%s' because it is already re-exported from dylib '%s'", atom->name(), dylib->installPath());
+					continue;
+				}
 			}
+		}
+		exportedAtoms.push_back(atom);
+	}
+
+    mach_o::ExportsTrie::Getter get = ^(size_t index) {
+		const ld::Atom* atom = exportedAtoms[index];
+        mach_o::ExportsTrie::Export exportedSymbol;
+		exportedSymbol.name = atom->name();
+		exportedSymbol.flags = (atom->contentType() == ld::Atom::typeTLV) ? EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL : EXPORT_SYMBOL_FLAGS_KIND_REGULAR;
+		exportedSymbol.other = 0;
+		exportedSymbol.offset = atom->finalAddress() - imageBaseAddress;
+		if ( atom->definition() == ld::Atom::definitionProxy ) {
+			exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_REEXPORT;
+			if ( atom->combine() == ld::Atom::combineByName )
+				exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
+			exportedSymbol.other = this->_writer.compressedOrdinalForAtom(atom);
 			if ( atom->isAlias() ) {
 				// alias proxy means symbol was re-exported with a name change
 				const ld::Atom* aliasOf = NULL;
@@ -1463,61 +1474,53 @@ void ExportInfoAtom<A>::encode() const
 					}
 				}
 				assert(aliasOf != NULL);
-				entry.importName = aliasOf->name();
+				exportedSymbol.importName = aliasOf->name();
 			}
 			else {
 				// symbol name stays same as re-export
-				entry.importName = atom->name();
+				exportedSymbol.importName = "";
 			}
-			entries.push_back(entry);
 			//fprintf(stderr, "re-export %s from lib %llu as %s\n", entry.importName, entry.other, entry.name);
 		}
 		else if ( atom->definition() == ld::Atom::definitionAbsolute ) {
-			entry.name = atom->name();
-			entry.flags = _options.canUseAbsoluteSymbols() ? EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE : EXPORT_SYMBOL_FLAGS_KIND_REGULAR;
-			entry.address = address;
-			entry.other = other;
-			entry.importName = NULL;
-			entries.push_back(entry);
+			exportedSymbol.flags   = _options.canUseAbsoluteSymbols() ? EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE : EXPORT_SYMBOL_FLAGS_KIND_REGULAR;
+			exportedSymbol.offset  = atom->finalAddress();
 		}
 		else {
 			if ( (atom->definition() == ld::Atom::definitionRegular) && (atom->combine() == ld::Atom::combineByName) )
-				flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
+				exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION;
 			if ( atom->isThumb() )
-				address |= 1;
+				exportedSymbol.offset |= 1;
 			if ( atom->contentType() == ld::Atom::typeResolver ) {
-				flags |= EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER;
+				exportedSymbol.flags |= EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER;
 				// set normal lookup to return stub address
 				// and add resolver function in new location that newer dyld's can access
-				other = address;
+				exportedSymbol.other = exportedSymbol.offset;
 				const ld::Atom* stub = stubForResolverFunction(atom);
-				address = stub->finalAddress() - imageBaseAddress;
+				exportedSymbol.offset = stub->finalAddress() - imageBaseAddress;
 				if ( stub->isThumb() )
-					address |= 1;
+					exportedSymbol.offset |= 1;
 			}
-			entry.name = atom->name();
-			entry.flags = flags;
-			entry.address = address; 
-			entry.other = other; 
-			entry.importName = NULL;
-			entries.push_back(entry);
 		}
 
-		if (_options.sharedRegionEligible() && strncmp(atom->section().segmentName(), "__DATA", 6) == 0) {
+		if ( _options.sharedRegionEligible() && (strncmp(atom->section().segmentName(), "__DATA", 6) == 0) ) {
 			// Maximum address is 64bit which is 10 bytes as a uleb128. Minimum is 1 byte
 			// Pad the section out so we can deal with addresses getting larger when __DATA segment
-			// is moved before __TEXT in dyld shared cache.
+			// is moved before __TEXT in dyld shared cache
 			padding += 9;
 		}
-	}
+        return exportedSymbol;
+    };
 
-	// sort vector by -exported_symbols_order, and any others by address
-	std::sort(entries.begin(), entries.end(), TrieEntriesSorter(_options));
-	
-	// create trie
-	mach_o::trie::makeTrie(entries, this->_encodedData.bytes());
+	mach_o::ExportsTrie trie(exportedAtoms.size(), get);
+	if ( mach_o::Error err = std::move(trie.buildError()) )
+		throwf("error creating exports trie: %s\n", err.message());
+	size_t          trieSize  = 0;
+	const uint8_t*  trieBytes = trie.bytes(trieSize);
 
-	//Add additional data padding for the unoptimized shared cache
+	this->_encodedData.append_mem(trieBytes, trieSize);
+
+	// Add additional data padding for the dyld shared cache
 	for (unsigned int i = 0; i < padding; ++i)
 		this->_encodedData.append_byte(0);
 
@@ -1678,34 +1681,34 @@ void SplitSegInfoV1Atom<arm64>::addSplitSegInfo(uint64_t address, ld::Fixup::Kin
 }
 #endif
 
+#if SUPPORT_ARCH_arm64_32
 template <>
-void SplitSegInfoV1Atom<ppc>::addSplitSegInfo(uint64_t address, ld::Fixup::Kind kind, uint32_t extra) const
+void SplitSegInfoV1Atom<arm64_32>::addSplitSegInfo(uint64_t address, ld::Fixup::Kind kind, uint32_t extra) const
 {
 	switch (kind) {
-		case ld::Fixup::kindStorePPCPicHigh16AddLow:
-			_ppcHi16Locations.push_back(address);
+		case ld::Fixup::kindStoreARM64Page21:
+		case ld::Fixup::kindStoreARM64GOTLoadPage21:
+		case ld::Fixup::kindStoreARM64GOTLeaPage21:
+		case ld::Fixup::kindStoreARM64TLVPLoadPage21:
+		case ld::Fixup::kindStoreTargetAddressARM64Page21:
+		case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPage21:
+		case ld::Fixup::kindStoreTargetAddressARM64GOTLeaPage21:
+			_adrpLocations.push_back(address);
 			break;
-		case ld::Fixup::kindStoreBigEndian32:
+		case ld::Fixup::kindStoreLittleEndian32:
+		case ld::Fixup::kindStoreARM64PCRelToGOT:
 			_32bitPointerLocations.push_back(address);
 			break;
-		default:
-			warning("codegen at address 0x%08llX prevents image from working in dyld shared cache", address);
-			break;
-	}
-}
-
-template <>
-void SplitSegInfoV1Atom<ppc64>::addSplitSegInfo(uint64_t address, ld::Fixup::Kind kind, uint32_t extra) const
-{
-	switch (kind) {
-		case ld::Fixup::kindStorePPCPicHigh16AddLow:
-			_ppcHi16Locations.push_back(address);
+ 		case ld::Fixup::kindStoreLittleEndian64:
+		case ld::Fixup::kindStoreTargetAddressLittleEndian64:
+			_64bitPointerLocations.push_back(address);
 			break;
 		default:
 			warning("codegen at address 0x%08llX prevents image from working in dyld shared cache", address);
 			break;
 	}
 }
+#endif
 
 template <typename A>
 void SplitSegInfoV1Atom<A>::uleb128EncodeAddresses(const std::vector<uint64_t>& locations) const
@@ -1737,6 +1740,12 @@ void SplitSegInfoV1Atom<A>::uleb128EncodeAddresses(const std::vector<uint64_t>& 
 template <typename A>
 void SplitSegInfoV1Atom<A>::encode() const
 {
+	if ( !_options.sharedRegionEligible() && _options.emitSharedRegionMarker() ) {
+		assert(this->_encodedData.size() == 0);
+		this->_encoded = true;
+		return;
+	}
+
 	// sort into group by pointer adjustment kind
 	std::vector<OutputFile::SplitSegInfoEntry>& info = this->_writer._splitSegInfos;
 	for (std::vector<OutputFile::SplitSegInfoEntry>::const_iterator it = info.begin(); it != info.end(); ++it) {
@@ -1866,6 +1875,12 @@ ld::Section SplitSegInfoV2Atom<A>::_s_section("__LINKEDIT", "__splitSegInfo", ld
 template <typename A>
 void SplitSegInfoV2Atom<A>::encode() const
 {
+	if ( !_options.sharedRegionEligible() && _options.emitSharedRegionMarker() ) {
+		assert(this->_encodedData.size() == 0);
+		this->_encoded = true;
+		return;
+	}
+
 	// sort into group by adjustment kind
 	//fprintf(stderr, "_splitSegV2Infos.size=%lu\n", this->_writer._splitSegV2Infos.size());
 	WholeMap whole;
@@ -2017,7 +2032,9 @@ private:
 	{
 		 bool operator()(const ld::Fixup* left, const ld::Fixup* right)
 		 {
-			  return (left->offsetInAtom < right->offsetInAtom);
+			if (left->offsetInAtom != right->offsetInAtom)
+				return (left->offsetInAtom < right->offsetInAtom);
+			return (left->kind > right->kind);
 		 }
 	};
 
@@ -2071,56 +2088,54 @@ ld::Section DataInCodeAtom<A>::_s_section("__LINKEDIT", "__dataInCode", ld::Sect
 template <typename A>
 void DataInCodeAtom<A>::encode() const
 {
-	if ( this->_writer.hasDataInCode ) {
-		uint64_t mhAddress = 0;
-		for (std::vector<ld::Internal::FinalSection*>::iterator sit = _state.sections.begin(); sit != _state.sections.end(); ++sit) {
-			ld::Internal::FinalSection* sect = *sit;
-			if ( sect->type() == ld::Section::typeMachHeader )
-				mhAddress = sect->address;
-			if ( sect->type() != ld::Section::typeCode )
-				continue;
-			for (std::vector<const ld::Atom*>::iterator ait = sect->atoms.begin(); ait != sect->atoms.end(); ++ait) {
-				const ld::Atom*	atom = *ait;
-				// gather all code-in-data labels
-				std::vector<const ld::Fixup*> dataInCodeLabels;
-				for (ld::Fixup::iterator fit = atom->fixupsBegin(); fit != atom->fixupsEnd(); ++fit) {
-					switch ( fit->kind ) {
-						case ld::Fixup::kindDataInCodeStartData:
-						case ld::Fixup::kindDataInCodeStartJT8:
-						case ld::Fixup::kindDataInCodeStartJT16:
-						case ld::Fixup::kindDataInCodeStartJT32:
-						case ld::Fixup::kindDataInCodeStartJTA32:
-						case ld::Fixup::kindDataInCodeEnd:
-							dataInCodeLabels.push_back(fit);
-							break;
-						default:
-							break;
-					}
+	uint64_t mhAddress = 0;
+	for (std::vector<ld::Internal::FinalSection*>::iterator sit = _state.sections.begin(); sit != _state.sections.end(); ++sit) {
+		ld::Internal::FinalSection* sect = *sit;
+		if ( sect->type() == ld::Section::typeMachHeader )
+			mhAddress = sect->address;
+		if ( sect->type() != ld::Section::typeCode )
+			continue;
+		for (std::vector<const ld::Atom*>::iterator ait = sect->atoms.begin(); ait != sect->atoms.end(); ++ait) {
+			const ld::Atom*	atom = *ait;
+			// gather all code-in-data labels
+			std::vector<const ld::Fixup*> dataInCodeLabels;
+			for (ld::Fixup::iterator fit = atom->fixupsBegin(); fit != atom->fixupsEnd(); ++fit) {
+				switch ( fit->kind ) {
+					case ld::Fixup::kindDataInCodeStartData:
+					case ld::Fixup::kindDataInCodeStartJT8:
+					case ld::Fixup::kindDataInCodeStartJT16:
+					case ld::Fixup::kindDataInCodeStartJT32:
+					case ld::Fixup::kindDataInCodeStartJTA32:
+					case ld::Fixup::kindDataInCodeEnd:
+						dataInCodeLabels.push_back(fit);
+						break;
+					default:
+						break;
 				}
-				// to do: sort labels by address
-				std::sort(dataInCodeLabels.begin(), dataInCodeLabels.end(), FixupByAddressSorter());
-				
-				// convert to array of struct data_in_code_entry
-				ld::Fixup::Kind prevKind = ld::Fixup::kindDataInCodeEnd;
-				uint32_t prevOffset = 0;
-				for ( std::vector<const ld::Fixup*>::iterator sfit = dataInCodeLabels.begin(); sfit != dataInCodeLabels.end(); ++sfit) {
-					if ( ((*sfit)->kind != prevKind) && (prevKind != ld::Fixup::kindDataInCodeEnd) ) {
-						int len = (*sfit)->offsetInAtom - prevOffset;
-						if ( len == 0 )
-							warning("multiple L$start$ labels found at same address in %s at offset 0x%04X", atom->name(), prevOffset);
-						this->encodeEntry(atom->finalAddress()+prevOffset-mhAddress, (*sfit)->offsetInAtom - prevOffset, prevKind);
-					}
-					prevKind = (*sfit)->kind;
-					prevOffset = (*sfit)->offsetInAtom;
+			}
+			// to do: sort labels by address
+			std::sort(dataInCodeLabels.begin(), dataInCodeLabels.end(), FixupByAddressSorter());
+
+			// convert to array of struct data_in_code_entry
+			ld::Fixup::Kind prevKind = ld::Fixup::kindDataInCodeEnd;
+			uint32_t prevOffset = 0;
+			for ( std::vector<const ld::Fixup*>::iterator sfit = dataInCodeLabels.begin(); sfit != dataInCodeLabels.end(); ++sfit) {
+				if ( ((*sfit)->kind != prevKind) && (prevKind != ld::Fixup::kindDataInCodeEnd) ) {
+					int len = (*sfit)->offsetInAtom - prevOffset;
+					if ( len == 0 )
+						warning("overlapping data-in-code in '%s' at offset 0x%04X", atom->name(), prevOffset);
+					this->encodeEntry(atom->finalAddress()+prevOffset-mhAddress, (*sfit)->offsetInAtom - prevOffset, prevKind);
 				}
-				if ( prevKind != ld::Fixup::kindDataInCodeEnd ) {
-					// add entry if function ends with data
-					this->encodeEntry(atom->finalAddress()+prevOffset-mhAddress, atom->size() - prevOffset, prevKind);
-				}
+				prevKind = (*sfit)->kind;
+				prevOffset = (*sfit)->offsetInAtom;
+			}
+			if ( prevKind != ld::Fixup::kindDataInCodeEnd ) {
+				// add entry if function ends with data
+				this->encodeEntry(atom->finalAddress()+prevOffset-mhAddress, atom->size() - prevOffset, prevKind);
 			}
 		}
 	}
-	
+
 	this->_encoded = true;
 }
 
@@ -2188,6 +2203,121 @@ void OptimizationHintsAtom<A>::encode() const
 	}
 	
 	this->_encoded = true;
+}
+
+class CodeSignatureAtom : public LinkEditAtom
+{
+public:
+												CodeSignatureAtom(const Options& opts, ld::Internal& state, OutputFile& writer)
+													: LinkEditAtom(opts, state, writer, _s_section, 16), _opts(opts) {
+														assert(opts.outputKind() != Options::kObjectFile);
+														this->_encoded = true;  // only works because this is last
+													}
+
+	// overrides of ld::Atom
+	virtual const char*							name() const		{ return "code signature"; }
+	// overrides of LinkEditAtom
+	virtual void								encode() const;
+
+			void								hash(uint8_t* wholeFileBuffer) const;
+
+private:
+	const Options& 				_opts;
+	mutable libcd*				_sigRef = nullptr;
+
+	static ld::Section			_s_section;
+
+};
+
+ld::Section CodeSignatureAtom::_s_section("__LINKEDIT", "__code_sign", ld::Section::typeLinkEdit, true);
+
+void CodeSignatureAtom::encode() const
+{
+	// calculate pages in binary to know how big codesignature needs to be
+	Internal::FinalSection* codeSignSect = _state.sections.back();
+	assert(codeSignSect->atoms[0] == this);
+	const size_t inBbufferSize = codeSignSect->fileOffset;
+
+	// create code signing object
+	_sigRef = libcd_create(inBbufferSize);
+
+	// figure out which hashes to use
+	__block ld::Platform sig_platform = ld::Platform::unknown;
+	__block uint32_t     sig_min_version;
+	_opts.platforms().forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool& stop) {
+		switch ( platform ) {
+		case Platform::unknown:
+		case Platform::freestanding:
+		case Platform::bridgeOS:
+			break;
+		case ld::Platform::macOS:
+		case ld::Platform::iOS:
+		case ld::Platform::tvOS:
+		case ld::Platform::iOS_simulator:
+		case ld::Platform::tvOS_simulator:
+		case ld::Platform::watchOS_simulator:
+		case ld::Platform::driverKit:
+		case ld::Platform::watchOS:
+		case ld::Platform::sepOS:
+		case ld::Platform::xrOS:
+		case ld::Platform::xrOS_simulator:
+			sig_platform = platform;
+			sig_min_version = minVersion;
+			break;
+		case ld::Platform::iOSMac:
+			// if this is zippered, don't overwrite macOS info
+			if ( sig_platform == ld::Platform::unknown ) {
+				sig_platform = platform;
+				sig_min_version = minVersion;
+			}
+			break;
+		}
+	});
+	if ( libcd_set_hash_types_for_platform_version(_sigRef, (int)sig_platform, (int)sig_min_version) != LIBCD_SET_HASH_TYPE_SUCCESS )
+		throw "can't determine codesign hash for output platform";
+
+	// set identifier (use installPath() because it returns a stable name)
+	const char* path      = _opts.installPath();
+	const char* lastSlash = strrchr(path, '/');
+	const char* leafName  = (lastSlash != nullptr) ? lastSlash+1 : path;
+	libcd_set_signing_id(_sigRef, leafName);
+
+	// add flags
+	libcd_set_flags(_sigRef, CS_ADHOC | CS_LINKER_SIGNED);
+
+	// set range of __TEXT
+	uint64_t flags = _opts.linkingMainExecutable() ? CS_EXECSEG_MAIN_BINARY : 0;
+	uint64_t textSize = 0;
+	bool foundText = false;
+	for (const Internal::FinalSection* sect : _state.sections) {
+		if ( strcmp(sect->segmentName(), "__TEXT") == 0 )
+			foundText = true;
+		else if ( foundText && (textSize == 0) ) // find first section after __TEXT
+			textSize = sect->fileOffset;
+	}
+	libcd_set_exec_seg(_sigRef, 0, textSize, flags);
+
+	// allocate space for code-signature (never used, sign is written directly to output buffer in hash())
+	this->_encodedData.alloc(libcd_superblob_size(_sigRef));
+
+	// align to pointer size
+	this->_encodedData.pad_to_size(8);
+	this->_encoded = true;
+
+	// update section size now that code signature size + padding is known
+	codeSignSect->size = this->_encodedData.size();
+}
+
+void CodeSignatureAtom::hash(uint8_t* wholeFileBuffer) const
+{
+	Internal::FinalSection* codeSignSect = _state.sections.back();
+	assert(codeSignSect->atoms[0] == this);
+	uint8_t* codeSignBuffer = &wholeFileBuffer[codeSignSect->fileOffset];
+
+	libcd_set_input_mem(_sigRef, wholeFileBuffer);
+	libcd_set_output_mem(_sigRef, codeSignBuffer, codeSignSect->size);
+	if ( libcd_serialize(_sigRef) != 0 )
+		throw "error code signing";
 }
 
 

@@ -22,7 +22,6 @@
  * @APPLE_LICENSE_HEADER_END@
  */
 
-
 #ifndef __LD_HPP__
 #define __LD_HPP__
 
@@ -40,6 +39,7 @@
 
 #include "configure.h"
 #include "PlatformSupport.h"
+#include "Containers.h"
 
 //FIXME: Only needed until we move VersionSet into PlatformSupport
 class Options;
@@ -113,11 +113,18 @@ public:
 		}
 	}
 
-	bool contains(ld::Platform platform) const {
+	bool contains(ld::Platform platform, uint32_t* minVersion=nullptr) const {
 		auto i = std::find_if(_versions.begin(), _versions.end(), [&platform](const PlatformVersion& version) {
 			return platform == version.platform;
 		});
-		return (i != _versions.end());
+		if (i != _versions.end()) {
+			if (minVersion != nullptr)
+				*minVersion = i->minVersion;
+			return true;
+		}
+		else {
+			return false;
+		}
 	}
 
 	bool contains(const ld::PlatformSet& platforms) const {
@@ -132,8 +139,9 @@ public:
 	}
 
 	uint32_t minOS(ld::Platform platform) const {
+		ld::Platform base = basePlatform(platform);
 		for (const auto& version : _versions) {
-			if (basePlatform(version.platform) == platform) {
+			if (basePlatform(version.platform) == base) {
 				return version.minVersion;
 			}
 		}
@@ -146,12 +154,24 @@ public:
 
 	bool minOS(const ld::VersionSet& requiredMinVersions) const {
 		__block bool retval = true;
-		forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool &stop) {
-			if (!requiredMinVersions.contains(basePlatform(platform)))
-				return;
-			if (minVersion < requiredMinVersions.minOS(basePlatform(platform))) {
+		// first look for exact platform match
+		__block bool exactPlatformMatchFound = false;
+		forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool& stop) {
+			uint32_t requiredMinVersion;
+			if ( requiredMinVersions.contains(platform, &requiredMinVersion) ) {
 				stop = true;
-				retval = false;
+				exactPlatformMatchFound = true;
+				retval = (minVersion >= requiredMinVersion);
+			}
+		});
+		if (exactPlatformMatchFound)
+			return retval;
+		// next look for inherited platform
+		forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool& stop) {
+			uint32_t requiredMinVersion;
+			if ( requiredMinVersions.contains(basePlatform(platform), &requiredMinVersion) ) {
+				stop = true;
+				retval = (minVersion >= requiredMinVersion);
 			}
 		});
 		return retval;
@@ -169,17 +189,18 @@ public:
 		};
 
 		forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool &stop) {
-			appendPlatform(platformInfo(platform).printName);
+			appendPlatform(nameFromPlatform(platform));
 		});
 
 		return retval;
 	}
 
 	void checkObjectCrosslink(const VersionSet& objectPlatforms, const std::string& targetPath, bool internalSDK,
-							  bool bitcode) const;
+							  bool bitcode, bool platformMismatchesAreWarning) const;
 	void checkDylibCrosslink(const VersionSet& dylibPlatforms, const std::string& targetPath,
 										 const std::string& dylibType, bool internalSDK, bool indirectDylib,
-										 bool bitcode) const;
+										 bool bitcode, bool isUnzipperedTwin, const char* installName,
+										 bool fromSDK, bool platformMismatchesAreWarning) const;
 	bool operator==(const VersionSet& other) const { return _versions == other._versions; }
 	bool operator<(const VersionSet& other) const { return _versions < other._versions; }
 };
@@ -193,8 +214,16 @@ static const PlatformVersion mac10_9 		(Platform::macOS, 0x000A0900);
 static const PlatformVersion mac10_12 		(Platform::macOS, 0x000A0C00);
 static const PlatformVersion mac10_14 		(Platform::macOS, 0x000A0E00);
 static const PlatformVersion mac10_15		(Platform::macOS, 0x000A0F00);
+static const PlatformVersion mac10_16		(Platform::macOS, 0x000A1000);
+static const PlatformVersion mac11_0		(Platform::macOS, 0x000B0000);
+static const PlatformVersion mac12_0		(Platform::macOS, 0x000C0000);
+static const PlatformVersion mac13_0		(Platform::macOS, 0x000D0000);
+static const PlatformVersion mac14_0		(Platform::macOS, 0x000E0000);
+static const PlatformVersion mac14_4		(Platform::macOS, 0x000E0400);
+static const PlatformVersion mac15_0		(Platform::macOS, 0x000F0000);
 static const PlatformVersion mac10_Future 	(Platform::macOS, 0x10000000);
 
+static const PlatformVersion iOS_1_0 		(Platform::iOS, 0x00010000); // ld64-port
 static const PlatformVersion iOS_2_0 		(Platform::iOS, 0x00020000);
 static const PlatformVersion iOS_3_1 		(Platform::iOS, 0x00030100);
 static const PlatformVersion iOS_4_2 		(Platform::iOS, 0x00040200);
@@ -208,31 +237,81 @@ static const PlatformVersion iOS_10_0 		(Platform::iOS, 0x000A0000);
 static const PlatformVersion iOS_11_0 		(Platform::iOS, 0x000B0000);
 static const PlatformVersion iOS_12_0 		(Platform::iOS, 0x000C0000);
 static const PlatformVersion iOS_13_0 		(Platform::iOS, 0x000D0000);
+static const PlatformVersion iOS_13_4 		(Platform::iOS, 0x000D0400);
+static const PlatformVersion iOS_14_0 		(Platform::iOS, 0x000E0000);
+static const PlatformVersion iOS_15_0		(Platform::iOS, 0x000F0000);
+static const PlatformVersion iOS_16_0		(Platform::iOS, 0x00100000);
+static const PlatformVersion iOS_17_0		(Platform::iOS, 0x00110000);
+static const PlatformVersion iOS_17_4		(Platform::iOS, 0x00110400);
+static const PlatformVersion iOS_18_0		(Platform::iOS, 0x00120000);
 static const PlatformVersion iOS_Future 	(Platform::iOS, 0x10000000);
 
 static const PlatformVersion watchOS_1_0 		(Platform::watchOS, 0x00010000);
 static const PlatformVersion watchOS_2_0 		(Platform::watchOS, 0x00020000);
 static const PlatformVersion watchOS_5_0 		(Platform::watchOS, 0x00050000);
 static const PlatformVersion watchOS_6_0 		(Platform::watchOS, 0x00060000);
+static const PlatformVersion watchOS_7_0 		(Platform::watchOS, 0x00070000);
+static const PlatformVersion watchOS_8_0		(Platform::watchOS, 0x00080000);
+static const PlatformVersion watchOS_9_0		(Platform::watchOS, 0x00090000);
+static const PlatformVersion watchOS_10_0		(Platform::watchOS, 0x000A0000);
+static const PlatformVersion watchOS_10_4		(Platform::watchOS, 0x000A0400);
+static const PlatformVersion watchOS_11_0		(Platform::watchOS, 0x000B0000);
 static const PlatformVersion watchOS_Future		(Platform::watchOS, 0x10000000);
 
 static const PlatformVersion tvOS_9_0 			(Platform::tvOS, 0x00090000);
 static const PlatformVersion tvOS_12_0 			(Platform::tvOS, 0x000C0000);
 static const PlatformVersion tvOS_13_0 			(Platform::tvOS, 0x000D0000);
+static const PlatformVersion tvOS_14_0 			(Platform::tvOS, 0x000E0000);
+static const PlatformVersion tvOS_15_0			(Platform::tvOS, 0x000F0000);
+static const PlatformVersion tvOS_16_0			(Platform::tvOS, 0x00100000);
+static const PlatformVersion tvOS_17_0			(Platform::tvOS, 0x00110000);
+static const PlatformVersion tvOS_17_4			(Platform::tvOS, 0x00110400);
+static const PlatformVersion tvOS_18_0			(Platform::tvOS, 0x00120000);
 static const PlatformVersion tvOS_Future		(Platform::tvOS, 0x10000000);
 
 static const PlatformVersion bridgeOS_1_0 			(Platform::bridgeOS, 0x00010000);
 static const PlatformVersion bridgeOS_4_0 			(Platform::bridgeOS, 0x00040000);
+static const PlatformVersion bridgeOS_5_0 			(Platform::bridgeOS, 0x00050000);
+static const PlatformVersion bridgeOS_6_0			(Platform::bridgeOS, 0x00060000);
+static const PlatformVersion bridgeOS_7_0			(Platform::bridgeOS, 0x00070000);
+static const PlatformVersion bridgeOS_8_0			(Platform::bridgeOS, 0x00080000);
+static const PlatformVersion bridgeOS_9_0			(Platform::bridgeOS, 0x00090000);
 static const PlatformVersion bridgeOS_Future		(Platform::bridgeOS, 0x10000000);
 
+static const PlatformVersion driverKit_19_0 		(Platform::driverKit, 0x00130000);
+static const PlatformVersion driverKit_20_0 		(Platform::driverKit, 0x00140000);
+static const PlatformVersion driverKit_21_0 		(Platform::driverKit, 0x00150000);
+static const PlatformVersion driverKit_22_0			(Platform::driverKit, 0x00160000);
+static const PlatformVersion driverKit_23_0			(Platform::driverKit, 0x00170000);
+static const PlatformVersion driverKit_24_0			(Platform::driverKit, 0x00180000);
+static const PlatformVersion driverKit_Future		(Platform::driverKit, 0x10000000);
+
+static const PlatformVersion xrOS_1_0			(Platform::xrOS, 0x00010000);
+static const PlatformVersion xrOS_1_1			(Platform::xrOS, 0x00010100);
+static const PlatformVersion xrOS_2_0			(Platform::xrOS, 0x00020000);
+static const PlatformVersion xrOS_Future		(Platform::xrOS, 0x10000000);
+
+static const PlatformVersion sepOS_1_0				(Platform::sepOS, 0x00010000);
+
+
+static const PlatformVersion watchOS_sim_8_0		(Platform::watchOS_simulator, 0x00080000);
+static const PlatformVersion iOS_sim_15_0		    (Platform::iOS_simulator,     0x000F0000);
+static const PlatformVersion tvOS_sim_15_0		    (Platform::tvOS_simulator,    0x000F0000);
 
 // Platform Sets
+static const PlatformSet simulatorPlatforms ( {
+       Platform::iOS_simulator,
+       Platform::tvOS_simulator,
+       Platform::watchOS_simulator,
+       Platform::xrOS_simulator,
+} );
 
-static const PlatformSet simulatorPlatforms ( {Platform::iOS_simulator, Platform::tvOS_simulator, Platform::watchOS_simulator} );
+
 
 //FIXME do we need to add simulatots to these?
 //FIXME Are the dates correct?
-static const VersionSet version2007		({mac10_4, iOS_2_0});
+static const VersionSet version2007		({mac10_4, iOS_1_0}); // ld64-port iOS_2_0 -> iOS_1_0
+static const VersionSet version2007Fall ({mac10_5, iOS_1_0}); // ld64-port
 static const VersionSet version2008 	({mac10_5, iOS_2_0});
 static const VersionSet version2008Fall ({mac10_5, iOS_3_1});
 static const VersionSet version2009 	({mac10_6, iOS_3_1});
@@ -242,13 +321,38 @@ static const VersionSet version2010Fall ({mac10_7, iOS_4_3});
 static const VersionSet version2012 	({mac10_8, iOS_6_0});
 static const VersionSet version2013 	({mac10_9, iOS_7_0});
 static const VersionSet version2019Fall ({mac10_15, iOS_13_0, watchOS_6_0, tvOS_13_0, bridgeOS_4_0});
+static const VersionSet version2020Fall ({mac10_16, iOS_14_0, watchOS_7_0, tvOS_14_0, bridgeOS_5_0});
 
-static const VersionSet supportsSplitSegV2 		({mac10_12, iOS_9_0, watchOS_2_0, tvOS_9_0});
+static const VersionSet version2021Fall ({mac12_0, iOS_15_0, watchOS_8_0, tvOS_15_0, bridgeOS_6_0,
+	xrOS_1_0,
+});
+
+static const VersionSet version2022Fall ({mac13_0, iOS_16_0, watchOS_9_0, tvOS_16_0, bridgeOS_7_0, sepOS_1_0,
+		xrOS_1_0,
+});
+
+static const VersionSet version2024Fall ({mac15_0, iOS_18_0, watchOS_11_0, tvOS_18_0, bridgeOS_9_0, sepOS_1_0,
+		xrOS_2_0,
+});
+
+
+static const VersionSet supportsSplitSegV2 		({mac10_12, iOS_9_0, watchOS_2_0, tvOS_9_0, driverKit_20_0,
+});
+
 // FIXME: Use the comment out line instead.
 static const VersionSet supportsLCBuildVersion 	({mac10_14, iOS_12_0, watchOS_5_0, tvOS_12_0, bridgeOS_1_0});
-static const VersionSet supportsPIE				({mac10_5, iOS_4_2});
+
+static const VersionSet supportsPIE				({mac10_5, iOS_4_2,
+	xrOS_1_0,
+});
+
 static const VersionSet supportsTLV  			({mac10_7, iOS_9_0});
-static const VersionSet supportsChainedFixups 	({mac10_15, iOS_13_0, watchOS_6_0, tvOS_13_0, bridgeOS_Future});
+// simulator does not support chained fixups until iOS 15, watchOS 8, and tvOS 14
+static const VersionSet supportsChainedFixups 	({mac12_0, iOS_sim_15_0, iOS_13_4, watchOS_sim_8_0, watchOS_7_0, tvOS_sim_15_0, tvOS_14_0, bridgeOS_Future});
+
+static const VersionSet supportsConstClassRefs 	({mac14_4, iOS_17_4, watchOS_10_4, tvOS_17_4, bridgeOS_Future,
+		xrOS_1_1,
+});
 
 // Forward declaration for bitcode support
 class Bitcode;
@@ -273,6 +377,17 @@ public:
 		virtual				~AtomHandler() {}
 		virtual void		doAtom(const class Atom&) = 0;
 		virtual void		doFile(const class File&) = 0;
+	};
+
+	class AtomSinkHandler: public AtomHandler {
+	public:
+		std::vector<const ld::Atom*> atoms;
+
+		virtual void	doAtom(const ld::Atom& atom) final {
+			atoms.push_back(&atom);
+		}
+
+		virtual void	doFile(const ld::File&) final {}
 	};
 
 	//
@@ -316,6 +431,8 @@ public:
 	public:
 		Ordinal() : _ordinal(0) {};
 
+		uint64_t rawValue() { return _ordinal; }
+
 		static const Ordinal NullOrdinal()		{ return Ordinal((uint64_t)0); }
 		
 		const bool validOrdinal() const { return _ordinal != 0; }
@@ -342,9 +459,8 @@ public:
 		static const ld::File::Ordinal LTOOrdinal()			{ return Ordinal(kLTOPartition, 0, 0, 0); }
 
 		// For linker options embedded in object files
-		static const ld::File::Ordinal linkeOptionBase() { return Ordinal(kIndirectDylibPartition, 1, 0, 0); }
-		const Ordinal nextLinkerOptionOrdinal() { return nextCounter(); };
-
+		static const ld::File::Ordinal linkerOptionBase() { return Ordinal(kLinkerOptionPartition, 1, 0, 0); }
+		const Ordinal nextLinkerOptionOrdinal() { return nextMinorIndex(); };
 	};
 	
 	typedef enum { Reloc, Dylib, Archive, Other } Type;
@@ -360,6 +476,7 @@ public:
 	virtual uint8_t						swiftVersion() const	{ return 0; }		// ABI version, now fixed
 	virtual uint16_t					swiftLanguageVersion() const	{ return 0; }	// language version in 4.4 format
 	virtual uint32_t					cpuSubType() const		{ return 0; }
+	virtual uint8_t						cpuSubTypeFlags() const	{ return 0; }
 	virtual uint32_t					subFileCount() const	{ return 1; }
 	virtual const VersionSet&			platforms() const		{ return _platforms; }
     bool								fileExists() const     { return _modTime != 0; }
@@ -430,13 +547,15 @@ namespace relocatable {
 		virtual bool						canScatterAtoms() const = 0;
 		virtual bool						hasLongBranchStubs()		{ return false; }
 		virtual bool						hasllvmProfiling() const    { return false; }
-		virtual bool  						hasObjC() const				{ return false; }
+		virtual bool						hasObjC() const				{ return false; }
+		virtual bool						objcHasSignedClassROs() const { return false; }
 		virtual bool						objcHasCategoryClassPropertiesField() const { return false; }
 		virtual LinkerOptionsList*			linkerOptions() const = 0;
 		virtual const ToolVersionList&		toolVersions() const = 0;
 		virtual SourceKind					sourceKind() const { return kSourceUnknown; }
 		virtual const uint8_t*				fileContent() const { return nullptr; }
 		virtual const std::vector<AstTimeAndPath>*	astFiles() const { return nullptr; }
+		virtual void						forEachLtoSymbol(void (^handler)(const char*)) const { }
 	};
 } // namespace relocatable
 
@@ -462,7 +581,7 @@ namespace dylib {
 												: ld::File(pth, modTime, ord, Dylib), _dylibInstallPath(NULL), _frameworkName(NULL),
 												_dylibTimeStamp(0), _dylibCurrentVersion(0), _dylibCompatibilityVersion(0),
 												_explicitlyLinked(false), _implicitlyLinked(false), _speculativelyLoaded(false),
-												_lazyLoadedDylib(false), _forcedWeakLinked(false), _reExported(false),
+												_forcedWeakLinked(false), _needed(false), _reExported(false),
 												_upward(false), _dead(false) { }
 				const char*					installPath() const			{ return _dylibInstallPath; }
 				const char*					frameworkName() const		{ return _frameworkName; }
@@ -477,11 +596,11 @@ namespace dylib {
 				bool						speculativelyLoaded() const	{ return _speculativelyLoaded; }
 
 				// attributes of how dylib will be used when linked
-				void						setWillBeLazyLoadedDylb()		{ _lazyLoadedDylib = true; }
-				bool						willBeLazyLoadedDylib() const	{ return _lazyLoadedDylib; }
 				void						setForcedWeakLinked()			{ _forcedWeakLinked = true; }
 				bool						forcedWeakLinked() const		{ return _forcedWeakLinked; }
-															
+				void						setNeededDylib()				{ _needed = true; }
+				bool						neededDylib() const				{ return _needed; }
+
 				void						setWillBeReExported()			{ _reExported = true; }
 				bool						willBeReExported() const		{ return _reExported; }
 				void						setWillBeUpwardDylib()			{ _upward = true; }
@@ -490,6 +609,7 @@ namespace dylib {
 				bool						willRemoved() const				{ return _dead; }
 				
 		virtual void						processIndirectLibraries(DylibHandler* handler, bool addImplicitDylibs) = 0;
+		virtual bool						indirectLibrariesProcessed() const = 0;
 		virtual bool						providedExportAtom() const = 0;
 		virtual const char*					parentUmbrella() const = 0;
 		virtual const std::vector<const char*>*	allowableClients() const = 0;
@@ -503,6 +623,8 @@ namespace dylib {
 		virtual bool						installPathVersionSpecific() const { return false; }
 		virtual bool						appExtensionSafe() const = 0;
 		virtual void						forEachExportedSymbol(void (^handler)(const char* symbolName, bool weakDef)) const = 0;
+		virtual bool						hasReExportedDependentsThatProvidedExportAtom() const { return false; }
+		virtual bool						isUnzipperedTwin() const { return false; }
 
 	public:
 		const char*							_dylibInstallPath;
@@ -513,8 +635,8 @@ namespace dylib {
 		bool								_explicitlyLinked;
 		bool								_implicitlyLinked;
 		bool								_speculativelyLoaded;
-		bool								_lazyLoadedDylib;
 		bool								_forcedWeakLinked;
+		bool								_needed;
 		bool								_reExported;
 		bool								_upward;
 		bool								_dead;
@@ -548,12 +670,12 @@ public:
 	enum Type { typeUnclassified, typeCode, typePageZero, typeImportProxies, typeLinkEdit, typeMachHeader, typeStack,
 				typeLiteral4, typeLiteral8, typeLiteral16, typeConstants, typeTempLTO, typeTempAlias,
 				typeCString, typeNonStdCString, typeCStringPointer, typeUTF16Strings, typeCFString, typeObjC1Classes,
-				typeCFI, typeLSDA, typeDtraceDOF, typeUnwindInfo, typeObjCClassRefs, typeObjC2CategoryList,
-				typeZeroFill, typeTentativeDefs, typeLazyPointer, typeStub, typeNonLazyPointer, typeDyldInfo, 
+				typeCFI, typeLSDA, typeDtraceDOF, typeUnwindInfo, typeObjCClassRefs, typeObjC2CategoryList, typeObjC2ClassList,
+				typeZeroFill, typeTentativeDefs, typeLazyPointer, typeStub, typeStubObjC, typeNonLazyPointer, typeDyldInfo, 
 				typeLazyDylibPointer, typeStubHelper, typeInitializerPointers, typeTerminatorPointers,
 				typeStubClose, typeLazyPointerClose, typeAbsoluteSymbols, typeThreadStarts, typeChainStarts,
 				typeTLVDefs, typeTLVZeroFill, typeTLVInitialValues, typeTLVInitializerPointers, typeTLVPointers,
-				typeFirstSection, typeLastSection, typeDebug, typeSectCreate, typeInitOffsets };
+				typeFirstSection, typeLastContentSection, typeLastSection, typeDebug, typeSectCreate, typeInitOffsets, typeInterposing, typeRebaseRLE };
 
 
 					Section(const char* sgName, const char* sctName,
@@ -601,6 +723,8 @@ private:
 // Atom holding the reference where the fix-up (relocation) will be applied.
 //
 //
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wpadded"
 struct Fixup 
 {
 	enum TargetBinding { bindingNone, bindingByNameUnbound, bindingDirectlyBound, bindingByContentBound, bindingsIndirectlyBound };
@@ -649,10 +773,9 @@ struct Fixup
 					kindStoreARM64TLVPLoadNowLeaPage21, kindStoreARM64TLVPLoadNowLeaPageOff12,
 					kindStoreARM64PointerToGOT, kindStoreARM64PCRelToGOT,
 #endif
-					// PowerPC specific store kinds
-					kindStorePPCBranch24, kindStorePPCBranch14,
-					kindStorePPCPicLow14, kindStorePPCPicLow16, kindStorePPCPicHigh16AddLow,
-					kindStorePPCAbsLow14, kindStorePPCAbsLow16, kindStorePPCAbsHigh16AddLow, kindStorePPCAbsHigh16,
+#if SUPPORT_ARCH_arm64_32
+					kindStoreARM64PointerToGOT32,
+#endif
 					// dtrace probes
 					kindDtraceExtra,
 					kindStoreX86DtraceCallSiteNop, kindStoreX86DtraceIsEnableSiteClear,
@@ -694,6 +817,7 @@ struct Fixup
 					kindStoreTargetAddressARM64Branch26,		// kindSetTargetAddress + kindStoreARM64Branch26
 					kindStoreTargetAddressARM64Page21,			// kindSetTargetAddress + kindStoreARM64Page21
 					kindStoreTargetAddressARM64PageOff12,		// kindSetTargetAddress + kindStoreARM64PageOff12
+					kindStoreTargetAddressARM64PageOff12ConvertAddToLoad, // kindSetTargetAddress + kindStoreARM64PageOff12 and convert add to load
 					kindStoreTargetAddressARM64GOTLoadPage21,	// kindSetTargetAddress + kindStoreARM64GOTLoadPage21
 					kindStoreTargetAddressARM64GOTLoadPageOff12,// kindSetTargetAddress + kindStoreARM64GOTLoadPageOff12
 					kindStoreTargetAddressARM64GOTLeaPage21,	// kindSetTargetAddress + kindStoreARM64GOTLeaPage21
@@ -710,12 +834,25 @@ struct Fixup
 					kindStoreTargetAddressLittleEndianAuth64,	// kindSetTargetAddress + kindStoreLittleEndianAuth64
 					kindSetAuthData,
 #endif
+#if SUPPORT_ARCH_riscv32
+					kindStoreRISCVBranch20,
+					kindStoreRISCVhi20,
+					kindStoreRISCVlo12,
+					kindStoreRISCVhi20GOT,
+					kindStoreRISCVlo12GOT,
+					kindStoreRISCVhi20PCRel,
+					kindStoreRISCVlo12PCRel,
+					kindStoreRISCVhi20PCRelGOT,
+					kindStoreRISCVlo12PCRelGOT,
+					kindStoreRISCVlo12PCRelwasGOT,
+					kindStoreRISCVlo12wasGOT,
+#endif
 			};
 
 #if SUPPORT_ARCH_arm64e
 	struct AuthData {
 		// clang encodes the combination of the key bits as these values.
-		typedef enum {
+		typedef enum : uint8_t {
 			ptrauth_key_asia = 0,
 			ptrauth_key_asib = 1,
 			ptrauth_key_asda = 2,
@@ -745,6 +882,7 @@ struct Fixup
 	bool			contentAddendOnly : 1;
 	bool			contentDetlaToAddendOnly : 1;
 	bool			contentIgnoresAddend : 1;
+	uint32_t		unusedPadding : 13;
 	
 	typedef Fixup*		iterator;
 
@@ -771,6 +909,12 @@ struct Fixup
 		contentAddendOnly(false), contentDetlaToAddendOnly(false), contentIgnoresAddend(false) 
 			{ assert(name != NULL); u.name = name; }
 		
+	Fixup(uint32_t off, Cluster c, Kind k, bool weakIm, uint32_t slot) :
+		offsetInAtom(off), kind(k), clusterSize(c), weakImport(weakIm),
+		binding(Fixup::bindingsIndirectlyBound),
+		contentAddendOnly(false), contentDetlaToAddendOnly(false), contentIgnoresAddend(false)
+			{ u.bindingIndex = slot; }
+
 	Fixup(uint32_t off, Cluster c, Kind k, TargetBinding b, const char* name) :
 		offsetInAtom(off), kind(k), clusterSize(c), weakImport(false), binding(b),  
 		contentAddendOnly(false), contentDetlaToAddendOnly(false), contentIgnoresAddend(false) 
@@ -894,6 +1038,7 @@ struct Fixup
 			case ld::Fixup::kindStoreTargetAddressARM64Branch26:
 			case ld::Fixup::kindStoreTargetAddressARM64Page21:
 			case ld::Fixup::kindStoreTargetAddressARM64PageOff12:
+			case ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad:
 			case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPage21:
 			case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPageOff12:
 			case ld::Fixup::kindStoreTargetAddressARM64GOTLeaPage21:
@@ -940,11 +1085,13 @@ struct Fixup
 			case ld::Fixup::kindStoreARMBranch24:
 			case ld::Fixup::kindStoreThumbBranch22:
 			case ld::Fixup::kindStoreARMLoad12:
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 			case ld::Fixup::kindStorePPCBranch24:
 			case ld::Fixup::kindStorePPCBranch14:
 			case ld::Fixup::kindStorePPCPicLow14:
 			case ld::Fixup::kindStorePPCPicLow16:
 			case ld::Fixup::kindStorePPCPicHigh16AddLow:
+#endif // SUPPORT_ARCH_ppc
 			case ld::Fixup::kindStoreTargetAddressX86PCRel32:
 			case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoad:
 			case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoadNowLEA:
@@ -967,6 +1114,7 @@ struct Fixup
 			case ld::Fixup::kindStoreARM64PCRelToGOT:
 			case ld::Fixup::kindStoreTargetAddressARM64Page21:
 			case ld::Fixup::kindStoreTargetAddressARM64PageOff12:
+			case ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad:
 			case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPage21:
 			case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPageOff12:
 			case ld::Fixup::kindStoreTargetAddressARM64GOTLeaPage21:
@@ -996,7 +1144,7 @@ struct Fixup
 	union LOH_arm64 {
 		uint64_t	addend;
 		struct {
-			unsigned	kind	:  6,
+			uint64_t	kind	:  6,
 						count	:  2,	// 00 => 1 addr, 11 => 4 addrs
 						delta1 : 14,	// 16-bit delta, low 2 bits assumed zero
 						delta2 : 14,
@@ -1006,6 +1154,7 @@ struct Fixup
 	};
 	
 };
+#pragma clang diagnostic pop
 
 //
 // ld::Atom
@@ -1026,7 +1175,7 @@ struct Fixup
 // to the C visibility of static, hidden, default.
 //
 // DefinitionKind:
-// An atom is one of five defintion kinds:
+// An atom is one of five definition kinds:
 //	regular			Most atoms.
 //	weak			C++ compiler makes some functions weak if there might be multiple copies
 //					that the linker needs to coalesce.
@@ -1060,7 +1209,7 @@ public:
 	enum Definition { definitionRegular, definitionTentative, definitionAbsolute, definitionProxy };
 	enum Combine { combineNever, combineByName, combineByNameAndContent, combineByNameAndReferences };
 	enum ContentType { typeUnclassified, typeZeroFill, typeCString, typeCFI, typeLSDA, typeSectionStart, 
-					typeSectionEnd, typeBranchIsland, typeLazyPointer, typeStub, typeNonLazyPointer, 
+					typeSectionEnd, typeBranchIsland, typeLazyPointer, typeStub, typeNonLazyPointer,
 					typeLazyDylibPointer, typeStubHelper, typeInitializerPointers, typeTerminatorPointers,
 					typeLTOtemporary, typeResolver,
 					typeTLV, typeTLVZeroFill, typeTLVInitialValue, typeTLVInitializerPointers, typeTLVPointer };
@@ -1117,6 +1266,8 @@ public:
 	virtual									~Atom() {}
 
 	const Section&							section() const				{ return *_section; }
+	bool									hasOutputSymbolIndex() const { return _outputSymbolIndex != UINT32_MAX; }
+	uint32_t								outputSymbolIndex() const   { return _outputSymbolIndex; }
 	Definition								definition() const			{ return _definition; }
 	Combine									combine() const				{ return _combine; }
 	Scope									scope() const				{ return _scope; }
@@ -1136,6 +1287,7 @@ public:
 	bool									live() const				{ return _live; }
 	uint8_t									machoSection() const		{ assert(_machoSection != 0); return _machoSection; }
 
+	void									setOutputSymbolIndex(uint32_t index) const { _outputSymbolIndex = index; }
 	void									setScope(Scope s)			{ _scope = s; }
 	void									setSymbolTableInclusion(SymbolTableInclusion i)			
 																		{ _symbolTableInclusion = i; }
@@ -1160,6 +1312,16 @@ public:
 	virtual const ld::File*				    originalFile() const       { return file(); }
 	virtual const char*						translationUnitSource() const { return NULL; }
 	virtual const char*						name() const = 0;
+	const std::string_view						getUserVisibleName() const {
+		auto* nm = name();
+		if (!nm)
+			return std::string_view();
+		const std::string_view visibleName(nm);
+		auto pos = visibleName.rfind(".llvm.");
+		if (pos == std::string_view::npos)
+			return visibleName;
+		return visibleName.substr(0, pos);
+	}
 	virtual uint64_t						objectAddress() const = 0;
 	virtual uint64_t						size() const = 0;
 	virtual void							copyRawContent(uint8_t buffer[]) const = 0;
@@ -1182,7 +1344,8 @@ public:
 	virtual LineInfo::iterator				endLineInfo() const { return NULL; }
 											
 											void setAttributesFromAtom(const Atom& a) { 
-													_section = a._section; 
+													_section = a._section;
+													_outputSymbolIndex = a._outputSymbolIndex;
 													_alignmentModulus = a._alignmentModulus;
 													_alignmentPowerOf2 = a._alignmentPowerOf2;
 													_definition = a._definition;
@@ -1215,6 +1378,7 @@ protected:
 
 	const Section *						_section;
 	uint64_t							_address;
+	mutable uint32_t					_outputSymbolIndex = UINT32_MAX;
 	uint16_t							_alignmentModulus;
 	uint8_t								_alignmentPowerOf2;
 	Definition							_definition : 2;
@@ -1245,24 +1409,12 @@ public:
 	virtual const ld::Atom*		indirectAtom(uint32_t bindingIndex) const = 0;
 };
 
-
-
-// utility classes for using std::unordered_map with c-strings
-struct CStringHash {
-	size_t operator()(const char* __s) const {
-		size_t __h = 0;
-		for ( ; *__s; ++__s)
-			__h = 5 * __h + *__s;
-		return __h;
-	};
-};
-struct CStringEquals
-{
-	bool operator()(const char* left, const char* right) const { return (strcmp(left, right) == 0); }
-};
-
-typedef	std::unordered_set<const char*, ld::CStringHash, ld::CStringEquals>  CStringSet;
-
+typedef enum {
+	ClassROSigningMismatch = -2,
+	ClassROSigningUnknown  = -1,
+	ClassROSigningDisabled = 0,
+	ClassROSigningEnabled  = 1,
+} ClassROSigning;
 
 class Internal
 {
@@ -1287,8 +1439,6 @@ public:
 		bool							hasLocalRelocs;
 		bool							hasExternalRelocs;
 	};
-	
-	typedef std::map<const ld::Atom*, FinalSection*>	AtomToSection;		
 
 	virtual uint64_t					assignFileOffsets() = 0;
 	virtual void						setSectionSizesAndAlignments() = 0;
@@ -1298,7 +1448,9 @@ public:
 										Internal() : bundleLoader(NULL),
 											entryPoint(NULL), classicBindingHelper(NULL),
 											lazyBindingHelper(NULL), compressedFastBinderProxy(NULL),
-											hasObjC(false),
+											objcMsgSendProxy(NULL), objcMsgSendSlot(0),
+											hasObjC(false), objcClassROPointerSigning(ClassROSigningUnknown),
+											hasArm64eABIVersion(false), arm64eABIVersion(0),
 											swiftVersion(0), swiftLanguageVersion(0),
 											cpuSubType(0), minOSVersion(0),
 											objectFileFoundWithNoVersion(false),
@@ -1309,15 +1461,17 @@ public:
 											hasWeakExternalSymbols(false),
 											someObjectHasOptimizationHints(false),
 											dropAllBitcode(false), embedMarkerOnly(false),
-											forceLoadCompilerRT(false)	{ }
+											forceLoadCompilerRT(false), cantUseChainedFixups(false)	{ }
 
 	std::vector<FinalSection*>					sections;
 	std::vector<ld::dylib::File*>				dylibs;
 	std::vector<std::string>					archivePaths;
 	std::vector<ld::relocatable::File::Stab>	stabs;
-	AtomToSection								atomToSection;		
-	CStringSet									unprocessedLinkerOptionLibraries;
-	CStringSet									unprocessedLinkerOptionFrameworks;
+	// Use ordered sets so that the way unprocessed libraries and frameworks are added is deterministic.
+	CStringOrderedSet							unprocessedLinkerOptionLibraries;
+	CStringOrderedSet							unprocessedLinkerOptionFrameworks;
+	CStringSet									linkerOptionNeededLibraries;
+	CStringSet									linkerOptionNeededFrameworks;
 	CStringSet									linkerOptionLibraries;
 	CStringSet									linkerOptionFrameworks;
 	CStringSet									missingLinkerOptionLibraries;
@@ -1325,6 +1479,7 @@ public:
 	std::vector<const ld::Atom*>				indirectBindingTable;
 	std::vector<const ld::relocatable::File*>	filesWithBitcode;
 	std::vector<const ld::relocatable::File*>	filesFromCompilerRT;
+	std::vector<const ld::relocatable::File*>	filesForLTO;
 	std::vector<const ld::Atom*>				deadAtoms;
 	std::unordered_set<const char*>				allUndefProxies;
 	std::unordered_set<uint64_t>				toolsVersions;
@@ -1333,7 +1488,13 @@ public:
 	const Atom*									classicBindingHelper;
 	const Atom*									lazyBindingHelper;
 	const Atom*									compressedFastBinderProxy;
+	const Atom*									rebaseRLEAtom;
+	const Atom*									objcMsgSendProxy;
+	uint32_t									objcMsgSendSlot;
 	bool										hasObjC;
+	ClassROSigning								objcClassROPointerSigning;
+	bool										hasArm64eABIVersion;
+	uint8_t										arm64eABIVersion;
 	uint8_t										swiftVersion;
 	uint16_t									swiftLanguageVersion;
 	uint32_t									cpuSubType;
@@ -1350,14 +1511,53 @@ public:
 	bool										dropAllBitcode;
 	bool										embedMarkerOnly;
 	bool										forceLoadCompilerRT;
+	bool										cantUseChainedFixups;
 	std::vector<std::string>					ltoBitcodePath;
 };
 
+// Utilities used by multiple files in ld64.
+struct utils {
+	// from cctools
+	static ssize_t write64(int fildes, const void* buf, size_t nbyte) {
+		const uint8_t* uchars = (uint8_t*)buf;
+		ssize_t        total  = 0;
 
+		while (nbyte)
+		{
+			/*
+			 * If we were writing socket- or stream-safe code we'd chuck the
+			 * entire buf to write(2) and then gracefully re-request bytes that
+			 * didn't get written. But write(2) will return EINVAL if you ask it to
+			 * write more than 2^31-1 bytes. So instead we actually need to throttle
+			 * the input to write.
+			 *
+			 * Historically code using write(2) to write to disk will assert that
+			 * that all of the requested bytes were written. It seems harmless to
+			 * re-request bytes as one does when writing to streams, with the
+			 * compromise that we will return immediately when write(2) returns 0
+			 * bytes written.
+			 */
+			size_t limit   = 0x7FFFFFFF;
+			size_t towrite = nbyte < limit ? nbyte : limit;
+			ssize_t wrote  = write(fildes, uchars, towrite);
+			if ( wrote == -1) {
+				// failure
+				return -1;
+			}
+			else if ( wrote == 0 ) {
+				// done
+				break;
+			}
+			else {
+				nbyte  -= wrote;
+				uchars += wrote;
+				total  += wrote;
+			}
+		}
 
-
-
-
+		return total;
+	};
+};
 
 } // namespace ld 
 

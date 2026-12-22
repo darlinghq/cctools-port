@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <vector>
 #include <map>
 
@@ -44,8 +45,8 @@ class File; // forward reference
 
 class GOTEntryAtom : public ld::Atom {
 public:
-											GOTEntryAtom(ld::Internal& internal, const ld::Atom* target, bool weakImport, bool weakDef, bool is64)
-				: ld::Atom(weakDef ? _s_sectionWeak : _s_section, ld::Atom::definitionRegular, ld::Atom::combineNever,
+											GOTEntryAtom(ld::Internal& internal, const ld::Atom* target, bool weakImport, bool is64)
+				: ld::Atom(_s_section, ld::Atom::definitionRegular, ld::Atom::combineNever,
 							ld::Atom::scopeLinkageUnit, ld::Atom::typeNonLazyPointer, 
 							symbolTableNotIn, false, false, false, (is64 ? ld::Atom::Alignment(3) : ld::Atom::Alignment(2))),
 				_fixup(0, ld::Fixup::k1of1, (is64 ? ld::Fixup::kindStoreTargetAddressLittleEndian64 : ld::Fixup::kindStoreTargetAddressLittleEndian32), target),
@@ -56,7 +57,7 @@ public:
 	virtual const ld::File*					file() const					{ return NULL; }
 	virtual const char*						name() const					{ return _target->name(); }
 	virtual uint64_t						size() const					{ return (_is64 ? 8 : 4); }
-	virtual uint64_t						objectAddress() const			{ return 0; }
+	virtual uint64_t						objectAddress() const;
 	virtual void							copyRawContent(uint8_t buffer[]) const { }
 	virtual void							setScope(Scope)					{ }
 	virtual ld::Fixup::iterator				fixupsBegin() const				{ return &_fixup; }
@@ -68,18 +69,26 @@ private:
 	bool									_is64;
 	
 	static ld::Section						_s_section;
-	static ld::Section						_s_sectionWeak;
 };
 
 ld::Section GOTEntryAtom::_s_section("__DATA", "__got", ld::Section::typeNonLazyPointer);
-ld::Section GOTEntryAtom::_s_sectionWeak("__DATA", "__got_weak", ld::Section::typeNonLazyPointer);
+
+uint64_t GOTEntryAtom::objectAddress() const
+{
+	// in case there are GOT slots to non-external atoms, return addr that is ordinal, so GOT sort is stable
+	if ( _target->scope() == ld::Atom::scopeTranslationUnit )
+		return _target->file()->ordinal().rawValue();
+	else
+		return 0;
+}
+
 
 #if SUPPORT_ARCH_arm64e
 
 class GOTAuthEntryAtom : public ld::Atom {
 public:
-											GOTAuthEntryAtom(ld::Internal& internal, const ld::Atom* target, bool weakImport, bool weakDef)
-				: ld::Atom(weakDef ? _s_sectionWeak : _s_section, ld::Atom::definitionRegular, ld::Atom::combineNever,
+											GOTAuthEntryAtom(ld::Internal& internal, const ld::Atom* target, bool weakImport)
+				: ld::Atom(_s_section, ld::Atom::definitionRegular, ld::Atom::combineNever,
 							ld::Atom::scopeLinkageUnit, ld::Atom::typeNonLazyPointer,
 							symbolTableNotIn, false, false, false, ld::Atom::Alignment(3)),
 				_fixup1(0, ld::Fixup::k1of2, ld::Fixup::kindSetAuthData, (ld::Fixup::AuthData){ 0, true, ld::Fixup::AuthData::ptrauth_key_asia }),
@@ -102,19 +111,24 @@ private:
 	const ld::Atom*							_target;
 
 	static ld::Section						_s_section;
-	static ld::Section						_s_sectionWeak;
 };
 
-ld::Section GOTAuthEntryAtom::_s_section("__DATA", "__got", ld::Section::typeNonLazyPointer);
-ld::Section GOTAuthEntryAtom::_s_sectionWeak("__DATA", "__got_weak", ld::Section::typeNonLazyPointer);
+ld::Section GOTAuthEntryAtom::_s_section("__DATA", "__auth_got", ld::Section::typeNonLazyPointer);
 
 #endif
 
+static uint64_t approxAtomAddress(const Options &opts, const ld::Atom *atom)
+{
+	// This doesn't take into account the size or layout of a segment.
+	uint64_t addr = opts.customSegmentAddress(atom->section().segmentName());
+	if (addr)
+		return addr;
+	return opts.machHeaderVmAddr();
+}
 
 static bool gotFixup(const Options& opts, ld::Internal& internal, const ld::Atom* targetOfGOT, const ld::Atom* fixupAtom,
-					 const ld::Fixup* fixup, bool* optimizable, bool* targetIsExternalWeakDef, bool* targetIsPersonalityFn)
+					 const ld::Fixup* fixup, bool* optimizable, bool* targetIsPersonalityFn)
 {
-	*targetIsExternalWeakDef = false;
 	*targetIsPersonalityFn = false;
 	switch (fixup->kind) {
 		case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoad:
@@ -122,10 +136,21 @@ static bool gotFixup(const Options& opts, ld::Internal& internal, const ld::Atom
 		case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPage21:
 		case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPageOff12:
 #endif
+#if SUPPORT_ARCH_riscv32
+		case ld::Fixup::kindStoreRISCVhi20PCRelGOT:
+		case ld::Fixup::kindStoreRISCVlo12PCRelGOT:
+		case ld::Fixup::kindStoreRISCVhi20GOT:
+		case ld::Fixup::kindStoreRISCVlo12GOT:
+#endif
+		{
 			// start by assuming this can be optimized
 			*optimizable = true;
 			// cannot do LEA optimization if target is in another dylib
 			if ( targetOfGOT->definition() == ld::Atom::definitionProxy ) 
+				*optimizable = false;
+			// rdar://95367013 (Linker crashes when using absolute symbols)
+			// cannot do LEA optimization if target is an absolute address
+			if ( targetOfGOT->definition() == ld::Atom::definitionAbsolute )
 				*optimizable = false;
 			// cannot do LEA optimization if target in __huge section
 			if ( internal.usingHugeSections && (targetOfGOT->size() > 1024*1024)
@@ -133,6 +158,10 @@ static bool gotFixup(const Options& opts, ld::Internal& internal, const ld::Atom
 												|| (targetOfGOT->section().type() == ld::Section::typeTentativeDefs)) ) {
 				*optimizable = false;
 			}
+			// ADRP only reaches +/- 4GB, so if custom sections are too far apart, don't try.
+			int64_t approxAdrpDistance = approxAtomAddress(opts, fixupAtom) - approxAtomAddress(opts, targetOfGOT);
+			if (std::abs(approxAdrpDistance) >= 0x100000000LL)
+				*optimizable = false;
 			if ( targetOfGOT->scope() == ld::Atom::scopeGlobal ) {
 				// cannot do LEA optimization if target is weak exported symbol
 				if ( ((targetOfGOT->definition() == ld::Atom::definitionRegular) || (targetOfGOT->definition() == ld::Atom::definitionProxy)) && (targetOfGOT->combine() == ld::Atom::combineByName) ) {
@@ -141,7 +170,6 @@ static bool gotFixup(const Options& opts, ld::Internal& internal, const ld::Atom
 						case Options::kDynamicLibrary:
 						case Options::kDynamicBundle:
 						case Options::kKextBundle:
-							*targetIsExternalWeakDef = true;
 							*optimizable = false;
 							break;
 						case Options::kStaticExecutable:
@@ -163,7 +191,9 @@ static bool gotFixup(const Options& opts, ld::Internal& internal, const ld::Atom
 			}
 			else if ( targetOfGOT->scope() == ld::Atom::scopeLinkageUnit) {
 				// <rdar://problem/12379969> don't do optimization if target is in custom segment
-				if ( opts.sharedRegionEligible() ) {
+				// <rdar://problem/70121432> disable GOT optimizations only for split-seg v1.
+				// <rdar://problem/70541565> disable on x86_64 until we get large shared cache.
+				if ( opts.sharedRegionEligible() && (!opts.sharedRegionEncodingV2() || opts.architecture() == CPU_TYPE_X86_64) ) {
 					const char* segName = targetOfGOT->section().segmentName();
 					if ( (strcmp(segName, "__TEXT") != 0) && (strcmp(segName, "__DATA") != 0) ) {
 						*optimizable = false;
@@ -171,6 +201,7 @@ static bool gotFixup(const Options& opts, ld::Internal& internal, const ld::Atom
 				}
 			}
 			return true;
+		}
 		case ld::Fixup::kindStoreX86PCRel32GOT:
 #if SUPPORT_ARCH_arm64
 		case ld::Fixup::kindStoreARM64PCRelToGOT:
@@ -203,8 +234,15 @@ struct AtomByNameSorter
 {
 	 bool operator()(const ld::Atom* left, const ld::Atom* right)
 	 {
-		  return (strcmp(left->name(), right->name()) < 0);
-	 }
+		if ( left == right )
+			return false;
+		int value = strcmp(left->name(), right->name());
+		if ( value == 0 ) {
+			// sort by .o order which is encoded in objectAddress()
+			return (left->objectAddress() < right->objectAddress());
+		}
+		return (value < 0);
+	}
 };
 
 struct GotMapEntry {
@@ -264,7 +302,6 @@ void doPass(const Options& opts, ld::Internal& internal)
 	// don't create GOT atoms during this loop because that could invalidate the sections iterator
 	std::vector<const ld::Atom*> atomsReferencingGOT;
 	std::map<const ld::Atom*,bool>		weakImportMap;
-	std::map<const ld::Atom*,bool>		weakDefMap;
 	atomsReferencingGOT.reserve(128);
 	for (std::vector<ld::Internal::FinalSection*>::iterator sit=internal.sections.begin(); sit != internal.sections.end(); ++sit) {
 		ld::Internal::FinalSection* sect = *sit;
@@ -315,38 +352,67 @@ void doPass(const Options& opts, ld::Internal& internal)
 				}
 #endif
 				bool optimizable;
-				bool targetIsExternalWeakDef;
 				bool targetIsPersonalityFn;
-				if ( !gotFixup(opts, internal, targetOfGOT, atom, fit, &optimizable, &targetIsExternalWeakDef, &targetIsPersonalityFn) )
+				if ( !gotFixup(opts, internal, targetOfGOT, atom, fit, &optimizable, &targetIsPersonalityFn) )
 					continue;
 				if ( optimizable ) {
 					// change from load of GOT entry to lea of target
 					if ( log ) fprintf(stderr, "optimized GOT usage in %s to %s\n", atom->name(), targetOfGOT->name());
-					switch ( fit->binding ) {
-						case ld::Fixup::bindingsIndirectlyBound:
-						case ld::Fixup::bindingDirectlyBound:
-							fit->binding = ld::Fixup::bindingDirectlyBound;
-							fit->u.target = targetOfGOT;
-							switch ( fit->kind ) {
-								case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoad:
-									fit->kind = ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoadNowLEA;
-									break;
-#if SUPPORT_ARCH_arm64
-								case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPage21:
-									fit->kind = ld::Fixup::kindStoreTargetAddressARM64GOTLeaPage21;
-									break;
-								case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPageOff12:
-									fit->kind = ld::Fixup::kindStoreTargetAddressARM64GOTLeaPageOff12;
-									break;
+					if ( fit->clusterSize == ld::Fixup::k2of2 ) {
+						switch (fit->kind ) {
+#if SUPPORT_ARCH_riscv32
+							case ld::Fixup::kindStoreRISCVlo12PCRelGOT:
+								fit->kind = ld::Fixup::kindStoreRISCVlo12PCRelwasGOT;
+								fit[-1].binding = ld::Fixup::bindingDirectlyBound;
+								fit[-1].u.target = targetOfGOT;
+								break;
+							case ld::Fixup::kindStoreRISCVlo12GOT:
+								fit->kind = ld::Fixup::kindStoreRISCVlo12wasGOT;
+								fit[-1].binding = ld::Fixup::bindingDirectlyBound;
+								fit[-1].u.target = targetOfGOT;
+								break;
+							case ld::Fixup::kindStoreRISCVhi20PCRelGOT:
+								fit->kind = ld::Fixup::kindStoreRISCVhi20PCRel;
+								fit[-1].binding = ld::Fixup::bindingDirectlyBound;
+								fit[-1].u.target = targetOfGOT;
+								break;
+							case ld::Fixup::kindStoreRISCVhi20GOT:
+								fit->kind = ld::Fixup::kindStoreRISCVhi20;
+								fit[-1].binding = ld::Fixup::bindingDirectlyBound;
+								fit[-1].u.target = targetOfGOT;
+								break;
 #endif
-								default:
-									assert(0 && "unsupported GOT reference kind");
-									break;
-							}
-							break;
-						default:
-							assert(0 && "unsupported GOT reference");
-							break;
+							default:
+								break;
+						}
+					}
+					else {
+						switch ( fit->binding ) {
+							case ld::Fixup::bindingsIndirectlyBound:
+							case ld::Fixup::bindingDirectlyBound:
+								fit->binding = ld::Fixup::bindingDirectlyBound;
+								fit->u.target = targetOfGOT;
+								switch ( fit->kind ) {
+									case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoad:
+										fit->kind = ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoadNowLEA;
+										break;
+#if SUPPORT_ARCH_arm64
+									case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPage21:
+										fit->kind = ld::Fixup::kindStoreTargetAddressARM64GOTLeaPage21;
+										break;
+									case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPageOff12:
+										fit->kind = ld::Fixup::kindStoreTargetAddressARM64GOTLeaPageOff12;
+										break;
+#endif
+									default:
+										assert(0 && "unsupported GOT reference kind");
+										break;
+								}
+								break;
+							default:
+								assert(0 && "unsupported GOT reference");
+								break;
+						}
 					}
 				}
 				else {
@@ -358,8 +424,6 @@ void doPass(const Options& opts, ld::Internal& internal)
 					}
 					if ( gotMap.count({ targetOfGOT, targetIsPersonalityFn }) == 0 )
 						gotMap[{ targetOfGOT, targetIsPersonalityFn }] = NULL;
-					// record if target is weak def
-					weakDefMap[targetOfGOT] = targetIsExternalWeakDef;
 					// record weak_import attribute
 					std::map<const ld::Atom*,bool>::iterator pos = weakImportMap.find(targetOfGOT);
 					if ( pos == weakImportMap.end() ) {
@@ -410,20 +474,24 @@ void doPass(const Options& opts, ld::Internal& internal)
 			is64 = true;
 			break;
 #endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			is64 = false;
+			break;
+#endif
 	}
 	
 	// make GOT entries
 	for (auto& entry : gotMap) {
 		if ( entry.second == NULL ) {
-			bool weakDef = opts.useDataConstSegment() && opts.sharedRegionEligible() && weakDefMap[entry.first.atom];
 #if SUPPORT_ARCH_arm64e
 			if ( entry.first.isPersonalityFn && (opts.supportsAuthenticatedPointers()) ) {
-				entry.second = new GOTAuthEntryAtom(internal, entry.first.atom, weakImportMap[entry.first.atom], weakDef);
+				entry.second = new GOTAuthEntryAtom(internal, entry.first.atom, weakImportMap[entry.first.atom]);
 				if (log) fprintf(stderr, "making new GOT slot for %s, gotMap[%p] = %p\n", entry.first.atom->name(), entry.first.atom, entry.second);
 				continue;
 			}
 #endif
-			entry.second = new GOTEntryAtom(internal, entry.first.atom, weakImportMap[entry.first.atom], weakDef, is64);
+			entry.second = new GOTEntryAtom(internal, entry.first.atom, weakImportMap[entry.first.atom], is64);
 			if (log) fprintf(stderr, "making new GOT slot for %s, gotMap[%p] = %p\n", entry.first.atom->name(), entry.first.atom, entry.second);
 		}
 	}
@@ -452,10 +520,9 @@ void doPass(const Options& opts, ld::Internal& internal)
                     break;    
 			}
 			bool optimizable;
-			bool targetIsExternalWeakDef;
 			bool targetIsPersonalityFn;
 			if ( (targetOfGOT == NULL) || !gotFixup(opts, internal, targetOfGOT, atom, fit,
-													&optimizable, &targetIsExternalWeakDef, &targetIsPersonalityFn) )
+													&optimizable, &targetIsPersonalityFn) )
 				continue;
 			if ( !optimizable ) {
 				// GOT use not optimized away, update to bind to GOT entry

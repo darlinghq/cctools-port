@@ -30,12 +30,12 @@
 #include <assert.h>
 #include <libkern/OSByteOrder.h>
 
+#include <algorithm>
 #include <vector>
-#include <set>
-#include <map>
 
 #include "Options.h"
 #include "MachOFileAbstraction.hpp"
+#include "Containers.h"
 #include "ld.hpp"
 
 #include "make_stubs.h"
@@ -74,7 +74,6 @@ private:
 
 	const Options&				_options;
 	const cpu_type_t			_architecture;
-	const bool					_lazyDylibsInUuse;
 	const bool					_compressedLINKEDIT;
 	const bool					_mightBeInSharedRegion;
 	const bool					_pic;
@@ -90,7 +89,9 @@ private:
 #include "stub_x86_classic.hpp"
 #include "stub_arm.hpp"
 #include "stub_arm_classic.hpp"
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 #include "stub_ppc_classic.hpp"
+#endif // SUPPORT_ARCH_ppc
 #if SUPPORT_ARCH_arm64
 #include "stub_arm64.hpp"
 #endif
@@ -108,7 +109,6 @@ Pass::Pass(const Options& opts)
 		usingDataConstSegment(opts.useDataConstSegment()),
 		_options(opts),
 		_architecture(opts.architecture()),
-		_lazyDylibsInUuse(opts.usingLazyDylibLinking()),
 		_compressedLINKEDIT(opts.makeCompressedDyldInfo()),
 		_mightBeInSharedRegion(opts.sharedRegionEligible()), 
 		_pic(opts.outputSlidable()),
@@ -161,6 +161,7 @@ const ld::Atom* Pass::stubableFixup(const ld::Fixup* fixup, ld::Internal& state)
 					}
 				}
 				break;
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 			case ld::Fixup::kindSetTargetAddress:
 				// PowerPC non-PIC code (e.g. -mlong-branch code in crt1.o from the 10.4 SDK)
 				// can materialize the address of a function in a dylib using ha16/lo16 pairs.
@@ -184,11 +185,31 @@ const ld::Atom* Pass::stubableFixup(const ld::Fixup* fixup, ld::Internal& state)
 				if ( (target != NULL) && (target->contentType() == ld::Atom::typeResolver) )
 					return target;
 				break;
+#endif // SUPPORT_ARCH_ppc
 			default:
 				if ( (target != NULL) && (target->contentType() == ld::Atom::typeResolver) ) {
 					// any pointer to a resolver needs to change to pointer to stub
 					return target;
 				}
+				break;
+		}
+	}
+	else if ( fixup->binding == ld::Fixup::bindingDirectlyBound ) {
+		const ld::Atom* target = fixup->u.target;
+		switch ( fixup->kind ) {
+			case ld::Fixup::kindStoreTargetAddressX86BranchPCRel32:
+			case ld::Fixup::kindStoreTargetAddressARMBranch24:
+			case ld::Fixup::kindStoreTargetAddressThumbBranch22:
+#if SUPPORT_ARCH_arm64
+			case ld::Fixup::kindStoreTargetAddressARM64Branch26:
+#endif
+				if ( target->definition() == ld::Atom::definitionProxy ) {
+					if ( strcmp(target->name(), "_objc_msgSend") == 0 ) {
+						return target;
+					}
+				}
+				break;
+			default:
 				break;
 		}
 	}
@@ -205,20 +226,16 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 								  || (target.definition() == ld::Atom::definitionProxy)) );
 
 	bool forLazyDylib = false;
-	const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(target.file());
-	if ( (dylib != NULL) && dylib->willBeLazyLoadedDylib() ) 
-		forLazyDylib = true;
 	bool stubToResolver = (target.contentType() == ld::Atom::typeResolver);
-#if SUPPORT_ARCH_arm_any || SUPPORT_ARCH_arm64 || SUPPORT_ARCH_arm64e
 	bool usingDataConst =  _options.useDataConstSegment() && _options.sharedRegionEligible();
-#endif
 
-	if ( usingCompressedLINKEDIT() && !forLazyDylib ) {
+	if ( usingCompressedLINKEDIT() && !forLazyDylib && !_options.noLazyBinding() ) {
 		if ( _internal->compressedFastBinderProxy == NULL )
 			throwf("symbol dyld_stub_binder not found (normally in libSystem.dylib).  Needed to perform lazy binding to function %s", target.name());
 	}
 
 	switch ( _architecture ) {
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case CPU_TYPE_POWERPC:
 			if ( _pic )
 				return new ld::passes::stubs::ppc::classic::StubPICAtom(*this, target, forLazyDylib, false, weakImport);
@@ -228,12 +245,13 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 		case CPU_TYPE_POWERPC64:
 			return new ld::passes::stubs::ppc::classic::StubPICAtom(*this, target, forLazyDylib, true, weakImport);
 			break;
+#endif // SUPPORT_ARCH_ppc
 #if SUPPORT_ARCH_i386
 		case CPU_TYPE_I386:
-			if ( usingCompressedLINKEDIT() && !forLazyDylib && _options.noLazyBinding() && !stubToResolver )
-				return new ld::passes::stubs::x86::NonLazyStubAtom(*this, target, weakImport);
+			if ( usingCompressedLINKEDIT() && !forLazyDylib && _options.noLazyBinding() )
+				return new ld::passes::stubs::x86::NonLazyStubAtom(*this, target, stubToResolver, weakImport);
 			else if ( _options.makeChainedFixups() && !stubToResolver )
-				return new ld::passes::stubs::x86::NonLazyStubAtom(*this, target, weakImport);
+				return new ld::passes::stubs::x86::NonLazyStubAtom(*this, target, stubToResolver, weakImport);
 			else if ( usingCompressedLINKEDIT() && !forLazyDylib )
 				return new ld::passes::stubs::x86::StubAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport);
 			else
@@ -246,7 +264,7 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 				return new ld::passes::stubs::x86_64::NonLazyStubAtom(*this, target, weakImport);
 			else if ( _options.makeChainedFixups() ) {
 				if ( stubToResolver )
-					return new ld::passes::stubs::x86_64::StubAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport);
+					return new ld::passes::stubs::x86_64::StubAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
 				else
 					return new ld::passes::stubs::x86_64::NonLazyStubAtom(*this, target, weakImport);
 			}
@@ -256,7 +274,7 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 				else if ( _options.noLazyBinding() && !stubToResolver )
 					return new ld::passes::stubs::x86_64::NonLazyStubAtom(*this, target, weakImport);
 				else
-					return new ld::passes::stubs::x86_64::StubAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport);
+					return new ld::passes::stubs::x86_64::StubAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
 			}
 			else
 				return new ld::passes::stubs::x86_64::classic::StubAtom(*this, target, stubToGlobalWeakDef, weakImport);
@@ -269,6 +287,13 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 				return new ld::passes::stubs::arm::StubPICKextAtom(*this, target, weakImport);
 			}
 			else if ( _options.makeChainedFixups() ) {
+				if ( _options.armFirmwareVariant() ) {
+					if ( stubToResolver )
+						throwf("unsupported lazy PIC resolver for arm Thumb");
+					else {
+						return new ld::passes::stubs::arm::ThumbStubPICAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
+					}
+				}
 				if ( stubToResolver )
 					return new ld::passes::stubs::arm::StubPICAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
 				else
@@ -285,10 +310,18 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 					return new ld::passes::stubs::arm::StubNoPICAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport);
 			} 
 			else {
-				if ( _pic )
-					return new ld::passes::stubs::arm::classic::StubPICAtom(*this, target, forLazyDylib, weakImport);
-				else
-					return new ld::passes::stubs::arm::classic::StubNoPICAtom(*this, target, forLazyDylib, weakImport);
+				if ( _options.armFirmwareVariant() ) {
+					if ( _pic )
+						return new ld::passes::stubs::arm::ThumbStubPICAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
+					else
+						return new ld::passes::stubs::arm::ThumbStubNoPICAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
+				}
+				else {
+					if ( _pic )
+						return new ld::passes::stubs::arm::classic::StubPICAtom(*this, target, forLazyDylib, weakImport);
+					else
+						return new ld::passes::stubs::arm::classic::StubNoPICAtom(*this, target, forLazyDylib, weakImport);
+				}
 			}
 			break;
 #endif
@@ -298,12 +331,10 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 			if ( (_options.subArchitecture() == CPU_SUBTYPE_ARM64E) && _options.useAuthenticatedStubs() ) {
 				if ( (_options.outputKind() == Options::kKextBundle) && _options.kextsUseStubs() )
 					return new ld::passes::stubs::arm64e::NonLazyStubAtom(*this, target, weakImport);
-				else if ( usingCompressedLINKEDIT() && !forLazyDylib && _options.noLazyBinding() && !stubToResolver )
-					return new ld::passes::stubs::arm64e::NonLazyStubAtom(*this, target, weakImport);
-				else if ( _options.makeChainedFixups() && !stubToResolver )
-					return new ld::passes::stubs::arm64e::NonLazyStubAtom(*this, target, weakImport);
-				else
+				else if ( stubToResolver )
 					return new ld::passes::stubs::arm64e::StubAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
+				else
+					return new ld::passes::stubs::arm64e::NonLazyStubAtom(*this, target, weakImport);
 				break;
 			}
 #endif
@@ -315,6 +346,16 @@ ld::Atom* Pass::makeStub(const ld::Atom& target, bool weakImport)
 				return new ld::passes::stubs::arm64::NonLazyStubAtom(*this, target, weakImport);
 			else
 				return new ld::passes::stubs::arm64::StubAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
+			break;
+#endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			if ( (_options.outputKind() == Options::kKextBundle) && _options.kextsUseStubs() )
+				return new ld::passes::stubs::arm64_32::NonLazyStubAtom(*this, target, weakImport);
+			else if ( _options.makeChainedFixups() && !stubToResolver )
+				return new ld::passes::stubs::arm64_32::NonLazyStubAtom(*this, target, weakImport);
+			else
+				return new ld::passes::stubs::arm64_32::StubAtom(*this, target, stubToGlobalWeakDef, stubToResolver, weakImport, usingDataConst);
 			break;
 #endif
 	}
@@ -333,6 +374,12 @@ void Pass::verifyNoResolverFunctions(ld::Internal& state)
 		}
 	}
 }
+
+struct StubTargetInfo {
+	ld::Atom* stub = nullptr;
+	std::vector<ld::Fixup*> references;
+	bool weakImport = false;
+};
 
 void Pass::process(ld::Internal& state)
 {
@@ -364,45 +411,31 @@ void Pass::process(ld::Internal& state)
 	
 	// walk all atoms and fixups looking for stubable references
 	// don't create stubs inline because that could invalidate the sections iterator
-	std::vector<const ld::Atom*> atomsCallingStubs;
-	std::map<const ld::Atom*,ld::Atom*> stubFor;
-	std::map<const ld::Atom*,bool>		weakImportMap;
-	atomsCallingStubs.reserve(128);
+	Map<const ld::Atom*, StubTargetInfo> infoForAtom;
 	uint64_t codeSize = 0;
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit=state.sections.begin(); sit != state.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
-		for (std::vector<const ld::Atom*>::iterator ait=sect->atoms.begin();  ait != sect->atoms.end(); ++ait) {
-			const ld::Atom* atom = *ait;
+	for (const ld::Internal::FinalSection* sect : state.sections) {
+		for (const ld::Atom* atom: sect->atoms) {
 			codeSize += atom->size();
-			bool atomNeedsStub = false;
 			for (ld::Fixup::iterator fit = atom->fixupsBegin(), end=atom->fixupsEnd(); fit != end; ++fit) {
 				const ld::Atom* stubableTargetOfFixup = stubableFixup(fit, state);
 				if ( stubableTargetOfFixup != NULL ) {
-					if ( !atomNeedsStub ) {
-						atomsCallingStubs.push_back(atom);
-						atomNeedsStub = true;
-					}
-					stubFor[stubableTargetOfFixup] = NULL;	
-					// record weak_import attribute
-					std::map<const ld::Atom*,bool>::iterator pos = weakImportMap.find(stubableTargetOfFixup);
-					if ( pos == weakImportMap.end() ) {
-						// target not in weakImportMap, so add
-						weakImportMap[stubableTargetOfFixup] = fit->weakImport;
-					}
-					else {
-						// target in weakImportMap, check for weakness mismatch
-						if ( pos->second != fit->weakImport ) {
-							// found mismatch
-							switch ( _options.weakReferenceMismatchTreatment() ) {
-								case Options::kWeakReferenceMismatchError:
-									throwf("mismatching weak references for symbol: %s", stubableTargetOfFixup->name());
-								case Options::kWeakReferenceMismatchWeak:
-									pos->second = true;
-									break;
-								case Options::kWeakReferenceMismatchNonWeak:
-									pos->second = false;
-									break;
-							}
+					const auto& [pos, inserted] = infoForAtom.try_emplace(stubableTargetOfFixup);
+					pos->second.references.push_back(fit);
+
+					if ( inserted ) {
+						// new entry, set weak import
+						pos->second.weakImport = fit->weakImport;
+					} else if ( pos->second.weakImport != fit->weakImport ) {
+						// handle weak import mismatch
+						switch ( _options.weakReferenceMismatchTreatment() ) {
+							case Options::kWeakReferenceMismatchError:
+								throwf("mismatching weak references for symbol: %s", stubableTargetOfFixup->name());
+							case Options::kWeakReferenceMismatchWeak:
+								pos->second.weakImport = true;
+								break;
+							case Options::kWeakReferenceMismatchNonWeak:
+								pos->second.weakImport = false;
+								break;
 						}
 					}
 				}
@@ -419,7 +452,7 @@ void Pass::process(ld::Internal& state)
 					else
 						throwf("resolver functions (%s) can only be used when targeting Mac OS X 10.6 or later", atom->name());
 				}
-				stubFor[atom] = NULL;	
+				infoForAtom.try_emplace(atom);
 			}
 		}
 	}
@@ -430,12 +463,12 @@ void Pass::process(ld::Internal& state)
 	if ( needStubForMain ) {
 		// _main not found in any .o files.  Currently have proxy to dylib 
 		// Add to map, so that a stub will be made
-		stubFor[state.entryPoint] = NULL;	
+		infoForAtom.try_emplace(state.entryPoint);
 	}
 	
 	// short circuit if no stubs needed
 	_internal = &state;
-	_stubCount = stubFor.size();
+	_stubCount = infoForAtom.size();
 	if ( _stubCount == 0 )
 		return;
 	
@@ -469,27 +502,22 @@ void Pass::process(ld::Internal& state)
     }
 	
 	// make stub atoms 
-	for (std::map<const ld::Atom*,ld::Atom*>::iterator it = stubFor.begin(); it != stubFor.end(); ++it) {
-		it->second = makeStub(*it->first, weakImportMap[it->first]);
+	for (auto& [atom, info] : infoForAtom) {
+		info.stub = makeStub(*atom, info.weakImport);
 	}
 	
-	// updated atoms to use stubs
-	for (std::vector<const ld::Atom*>::iterator it=atomsCallingStubs.begin(); it != atomsCallingStubs.end(); ++it) {
-		const ld::Atom* atom = *it;
-		for (ld::Fixup::iterator fit = atom->fixupsBegin(), end=atom->fixupsEnd(); fit != end; ++fit) {
-			const ld::Atom* stubableTargetOfFixup = stubableFixup(fit, state);
-			if ( stubableTargetOfFixup != NULL ) {
-				ld::Atom* stub = stubFor[stubableTargetOfFixup];
-				assert(stub != NULL && "stub not created");
-				fit->binding = ld::Fixup::bindingDirectlyBound;
-				fit->u.target = stub;
-			}
+	// update fixups to use stubs instead
+	for (const auto& [_, info]: infoForAtom ) {
+		assert(info.stub != NULL && "stub not created");
+		for (ld::Fixup* fit: info.references) {
+			fit->binding = ld::Fixup::bindingDirectlyBound;
+			fit->u.target = info.stub;
 		}
 	}
 	
 	// switch entry point from proxy to stub
 	if ( needStubForMain ) {
-		const ld::Atom* mainStub = stubFor[state.entryPoint];	
+		const ld::Atom* mainStub = infoForAtom[state.entryPoint].stub;
 		assert(mainStub != NULL);
 		state.entryPoint = mainStub;
 	}

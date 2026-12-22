@@ -31,13 +31,11 @@
 #include <limits.h>
 #include <unistd.h>
 
-#include <vector>
-#include <unordered_map>
-
 #include "Options.h"
 #include "ld.hpp"
 #include "Architectures.hpp"
 #include "MachOFileAbstraction.hpp"
+#include "Containers.h"
 
 namespace ld {
 namespace tool {
@@ -54,6 +52,7 @@ public:
 
 	virtual void								encode() = 0;
 	virtual bool								hasStabs(uint32_t& ssos, uint32_t& ssoe, uint32_t& sos, uint32_t& soe) { return false; }
+	virtual bool								isAltEntry(const ld::Atom* atom) { return false; }
 
 												ClassicLinkEditAtom(const Options& opts, ld::Internal& state, 
 																OutputFile& writer, const ld::Section& sect,
@@ -92,13 +91,14 @@ public:
 
 private:
 	enum { kBufferSize = 0x01000000 };
-	typedef std::unordered_map<const char*, int32_t, CStringHash, CStringEquals> StringToOffset;
+	using StringToOffset = CStringMap<int32_t>;
 
 	const uint32_t							_pointerSize;
 	std::vector<char*>						_fullBuffers;
 	char*									_currentBuffer;
 	uint32_t								_currentBufferUsed;
 	StringToOffset							_uniqueStrings;
+	bool									_skipUniquing;
 
 	static ld::Section			_s_section;
 };
@@ -108,13 +108,19 @@ ld::Section StringPoolAtom::_s_section("__LINKEDIT", "__string_pool", ld::Sectio
 
 StringPoolAtom::StringPoolAtom(const Options& opts, ld::Internal& state, OutputFile& writer, int pointerSize)
 	: ClassicLinkEditAtom(opts, state, writer, _s_section, pointerSize), 
-	 _pointerSize(pointerSize), _currentBuffer(NULL), _currentBufferUsed(0)
+	 _pointerSize(pointerSize), _currentBuffer(NULL), _currentBufferUsed(0), _skipUniquing(false)
 {
 	_currentBuffer = new char[kBufferSize];
 	// burn first byte of string pool (so zero is never a valid string offset)
 	_currentBuffer[_currentBufferUsed++] = ' ';
 	// make offset 1 always point to an empty string
 	_currentBuffer[_currentBufferUsed++] = '\0';
+
+	// guestimate symbol count as being double the number of global symbols
+	_uniqueStrings.reserve(state.indirectBindingTable.size()*2);
+
+	// to improve linking perfomance, don't dedup symbol strings in debug builds
+	_skipUniquing = !opts.deduplicateFunctions();
 }
 
 uint64_t StringPoolAtom::size() const
@@ -144,6 +150,15 @@ int32_t StringPoolAtom::add(const char* str)
 	if ( (_currentBufferUsed+lenNeeded) < kBufferSize ) {
 		_currentBufferUsed += lenNeeded;
 	}
+	// ld64-port
+	else if ( (_currentBufferUsed+lenNeeded) == kBufferSize ) {
+		// the copy ended with trailing '\0' at the end of the current buffer.
+		// we just allocate the next buffer
+		_fullBuffers.push_back(_currentBuffer);
+		_currentBuffer = new char[kBufferSize];
+		_currentBufferUsed = 0;
+	}
+	// ld64-port end
 	else {
 		int copied = kBufferSize-_currentBufferUsed-1;
 		// change trailing '\0' that strlcpy added to real char
@@ -166,14 +181,19 @@ uint32_t StringPoolAtom::currentOffset()
 
 int32_t StringPoolAtom::addUnique(const char* str)
 {
-	StringToOffset::iterator pos = _uniqueStrings.find(str);
-	if ( pos != _uniqueStrings.end() ) {
-		return pos->second;
+	if ( _skipUniquing ) {
+		return this->add(str);
 	}
 	else {
-		int32_t offset = this->add(str);
-		_uniqueStrings[str] = offset;
-		return offset;
+		StringToOffset::iterator pos = _uniqueStrings.find(str);
+		if ( pos != _uniqueStrings.end() ) {
+			return pos->second;
+		}
+		else {
+			int32_t offset = this->add(str);
+			_uniqueStrings[str] = offset;
+			return offset;
+		}
 	}
 }
 
@@ -211,6 +231,7 @@ public:
 	// overrides of ClassicLinkEditAtom
 	virtual void								encode();
 	virtual bool								hasStabs(uint32_t& ssos, uint32_t& ssoe, uint32_t& sos, uint32_t& soe);
+	virtual bool								isAltEntry(const ld::Atom* atom);
 
 private:
 	typedef typename A::P						P;
@@ -224,7 +245,6 @@ private:
 	uint32_t						stringOffsetForStab(const ld::relocatable::File::Stab& stab, StringPoolAtom* pool);
 	uint64_t						valueForStab(const ld::relocatable::File::Stab& stab);
 	uint8_t							sectionIndexForStab(const ld::relocatable::File::Stab& stab);
-	bool							isAltEntry(const ld::Atom* atom);
 
 	mutable std::vector<macho_nlist<P> >	_globals;
 	mutable std::vector<macho_nlist<P> >	_locals;
@@ -246,24 +266,32 @@ ld::Section SymbolTableAtom<A>::_s_section("__LINKEDIT", "__symbol_table", ld::S
 template <typename A>
 int	 SymbolTableAtom<A>::_s_anonNameIndex = 1;
 
+static bool chainLeadsTo(const ld::Atom* startAtom, const ld::Atom* targetAtom)
+{
+	if ( startAtom == targetAtom )
+		return true;
+
+	for (ld::Fixup::iterator fit = startAtom->fixupsBegin(); fit != startAtom->fixupsEnd(); ++fit) {
+		if ( (fit->kind == ld::Fixup::kindNoneFollowOn) && (fit->binding == Fixup::bindingDirectlyBound) ) {
+			const Atom* nextAtom = fit->u.target;
+			assert(nextAtom != NULL);
+			if ( chainLeadsTo(nextAtom, targetAtom) )
+				return true;
+		}
+	}
+	return false;
+}
 
 template <typename A>
 bool SymbolTableAtom<A>::isAltEntry(const ld::Atom* atom) 
 {
 	// alt entries have a group subordinate reference to the previous atom
 	for (ld::Fixup::iterator fit = atom->fixupsBegin(); fit != atom->fixupsEnd(); ++fit) {
-		if ( fit->kind == ld::Fixup::kindNoneGroupSubordinate ) {
-			if ( fit->binding == Fixup::bindingDirectlyBound ) {
-				const Atom* prevAtom = fit->u.target;
-				assert(prevAtom != NULL);
-				for (ld::Fixup::iterator fit2 = prevAtom->fixupsBegin(); fit2 != prevAtom->fixupsEnd(); ++fit2) {
-					if ( fit2->kind == ld::Fixup::kindNoneFollowOn ) {
-						if ( fit2->binding == Fixup::bindingDirectlyBound ) {
-							if ( fit2->u.target == atom )
-								return true;
-						}
-					}
-				}
+		if ( (fit->kind == ld::Fixup::kindNoneGroupSubordinate) && (fit->binding == Fixup::bindingDirectlyBound) ) {
+			const Atom* chainStart = fit->u.target;
+			assert(chainStart != NULL);
+			if ( chainLeadsTo(chainStart, atom) ) {
+				return true;
 			}
 		}
 	}
@@ -277,14 +305,21 @@ bool SymbolTableAtom<A>::addLocal(const ld::Atom* atom, StringPoolAtom* pool)
 	assert(atom->symbolTableInclusion() != ld::Atom::symbolTableNotIn);
 	 
 	// set n_strx
-	const char* symbolName = atom->name();
-	char anonName[32];
+	const char*      symbolName = atom->name();
+	std::string_view userName   = atom->getUserVisibleName();
+	if ( userName != symbolName ) {
+		//  name had .llvm.* on the end, make a new string without that suffix
+		std::string* namestr = new std::string(userName);
+		symbolName = namestr->c_str();
+	}
+
 	if ( this->_options.outputKind() == Options::kObjectFile ) {
 		if ( atom->contentType() == ld::Atom::typeCString ) {
 			if ( atom->combine() == ld::Atom::combineByNameAndContent ) {
 				// don't use 'l' labels for x86_64 strings
 				// <rdar://problem/6605499> x86_64 obj-c runtime confused when static lib is stripped
-				sprintf(anonName, "LC%u", _s_anonNameIndex++);
+				char* anonName;
+				asprintf(&anonName, "LC%u", _s_anonNameIndex++);
 				symbolName = anonName;
 			}
 		}
@@ -298,11 +333,14 @@ bool SymbolTableAtom<A>::addLocal(const ld::Atom* atom, StringPoolAtom* pool)
 				symbolName = "func.eh";
 		}
 		else if ( atom->symbolTableInclusion() == ld::Atom::symbolTableInWithRandomAutoStripLabel ) {
-			// make auto-strip anonymous name for symbol 
-			sprintf(anonName, "l%03u", _s_anonNameIndex++);
+			// make auto-strip anonymous name for symbol
+			char* anonName;
+			asprintf(&anonName, "l%03u", _s_anonNameIndex++);
+			//fprintf(stderr, "rename %s to %s\n", symbolName, anonName);
 			symbolName = anonName;
 		}
 	}
+
 	// <rdar://problem/43388350> ER: Coalesce the string pools for the symbol table when linking objects together
 	entry.set_n_strx(pool->addUnique(symbolName));
 
@@ -332,13 +370,13 @@ bool SymbolTableAtom<A>::addLocal(const ld::Atom* atom, StringPoolAtom* pool)
         desc |= REFERENCED_DYNAMICALLY;
     if ( atom->dontDeadStrip() && (this->_options.outputKind() == Options::kObjectFile) )
         desc |= N_NO_DEAD_STRIP;
-	if ( (atom->definition() == ld::Atom::definitionRegular) && (atom->combine() == ld::Atom::combineByName) )
+    if ( (atom->definition() == ld::Atom::definitionRegular) && (atom->combine() == ld::Atom::combineByName) )
 		desc |= N_WEAK_DEF;
 	if ( atom->isThumb() )
 		desc |= N_ARM_THUMB_DEF;
     if ( (this->_options.outputKind() == Options::kObjectFile) && this->_state.allObjectFilesScatterable && isAltEntry(atom) )
         desc |= N_ALT_ENTRY;
-	entry.set_n_desc(desc);
+    entry.set_n_desc(desc);
 
 	// set n_value ( address this symbol will be at if this executable is loaded at it preferred address )
 	if ( atom->definition() == ld::Atom::definitionAbsolute ) 
@@ -417,7 +455,7 @@ void SymbolTableAtom<A>::addGlobal(const ld::Atom* atom, StringPoolAtom* pool)
         desc |= N_ALT_ENTRY;
     if ( (this->_options.outputKind() == Options::kObjectFile) && atom->cold() )
         desc |= N_COLD_FUNC;
-	if ( (atom->definition() == ld::Atom::definitionRegular) && (atom->combine() == ld::Atom::combineByName) ) {
+    if ( (atom->definition() == ld::Atom::definitionRegular) && (atom->combine() == ld::Atom::combineByName) ) {
 		desc |= N_WEAK_DEF;
 		// <rdar://problem/6783167> support auto hidden weak symbols: .weak_def_can_be_hidden
 		if ( (atom->scope() == ld::Atom::scopeGlobal) && atom->autoHide() && (this->_options.outputKind() == Options::kObjectFile) ) 
@@ -606,7 +644,10 @@ uint64_t SymbolTableAtom<A>::valueForStab(const ld::relocatable::File::Stab& sta
 			else
 				return 0;  // <rdar://problem/7811357> work around for mismatch N_BNSYM 
 		case N_ENSYM:
-			return stab.atom->size();
+			if ( stab.atom != NULL )
+				return stab.atom->finalAddress();
+			else
+				return 0;  // <rdar://93130909> work around for mismatch N_ENSYM
 		case N_SO:
 			if ( stab.atom == NULL ) {
 				return 0;
@@ -637,6 +678,7 @@ uint32_t SymbolTableAtom<A>::stringOffsetForStab(const ld::relocatable::File::St
 				break;
 			}
 			// fall into uniquing case
+			[[clang::fallthrough]];
 		case N_SOL:
 		case N_BINCL:
 		case N_EXCL:
@@ -679,31 +721,23 @@ void SymbolTableAtom<A>::encode()
 	// make nlist entries for all global symbols
 	std::vector<const ld::Atom*>& globalAtoms = this->_writer._exportedAtoms;
 	_globals.reserve(globalAtoms.size());
-	uint32_t symbolIndex = localsCount;
-	this->_writer._globalSymbolsStartIndex = localsCount;
-	for (std::vector<const ld::Atom*>::const_iterator it=globalAtoms.begin(); it != globalAtoms.end(); ++it) {
-		const ld::Atom* atom = *it;
+	for (const ld::Atom* atom : globalAtoms) {
 		this->addGlobal(atom, this->_writer._stringPoolAtom);
-		this->_writer._atomToSymbolIndex[atom] = symbolIndex++;
 	}
-	this->_writer._globalSymbolsCount = symbolIndex - this->_writer._globalSymbolsStartIndex;
 
 	// make nlist entries for all undefined (imported) symbols
 	std::vector<const ld::Atom*>& importAtoms = this->_writer._importedAtoms;
 	_imports.reserve(importAtoms.size());
-	this->_writer._importSymbolsStartIndex = symbolIndex;
-	for (std::vector<const ld::Atom*>::const_iterator it=importAtoms.begin(); it != importAtoms.end(); ++it) {
-		this->addImport(*it, this->_writer._stringPoolAtom);
-		this->_writer._atomToSymbolIndex[*it] = symbolIndex++;
+	for (const ld::Atom* atom : importAtoms) {
+		this->addImport(atom, this->_writer._stringPoolAtom);
 	}
-	this->_writer._importSymbolsCount = symbolIndex - this->_writer._importSymbolsStartIndex;
 
 	// go back to start and make nlist entries for all local symbols
 	std::vector<const ld::Atom*>& localAtoms = this->_writer._localAtoms;
 	_locals.reserve(localsCount);
-	symbolIndex = 0;
-	this->_writer._localSymbolsStartIndex = 0;
-	_stabsIndexStart = 0;
+	for (const ld::Atom* atom : localAtoms) {
+		this->addLocal(atom, this->_writer._stringPoolAtom);
+	}
 	_stabsStringsOffsetStart = this->_writer._stringPoolAtom->currentOffset();
 	for (const ld::relocatable::File::Stab& stab : _state.stabs) {
 		macho_nlist<P> entry;
@@ -713,15 +747,11 @@ void SymbolTableAtom<A>::encode()
 		entry.set_n_value(valueForStab(stab));
 		entry.set_n_strx(stringOffsetForStab(stab, this->_writer._stringPoolAtom));
 		_locals.push_back(entry);
-		++symbolIndex;
 	}
-	_stabsIndexEnd = symbolIndex;
+	_stabsIndexStart = this->_writer._localSymbolsStartIndex + this->_writer._localSymbolsCount;
+	_stabsIndexEnd = _stabsIndexStart + _state.stabs.size();
 	_stabsStringsOffsetEnd = this->_writer._stringPoolAtom->currentOffset();
-	for (const ld::Atom* atom : localAtoms) {
-		if ( this->addLocal(atom, this->_writer._stringPoolAtom) )
-			this->_writer._atomToSymbolIndex[atom] = symbolIndex++;
-	}
-	this->_writer._localSymbolsCount = symbolIndex;
+	this->_writer._localSymbolsCount += _state.stabs.size();
 }
 
 template <typename A>
@@ -733,22 +763,12 @@ uint64_t SymbolTableAtom<A>::size() const
 template <typename A>
 void SymbolTableAtom<A>::copyRawContent(uint8_t buffer[]) const
 {
-#ifdef DARLING
-	// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
-	memcpy(&buffer[this->_writer._localSymbolsStartIndex*sizeof(macho_nlist<P>)], _locals.data(), 
+	memcpy(&buffer[this->_writer._localSymbolsStartIndex*sizeof(macho_nlist<P>)], _locals.data(),
 												this->_writer._localSymbolsCount*sizeof(macho_nlist<P>));
 	memcpy(&buffer[this->_writer._globalSymbolsStartIndex*sizeof(macho_nlist<P>)], _globals.data(),
 												this->_writer._globalSymbolsCount*sizeof(macho_nlist<P>));
-	memcpy(&buffer[this->_writer._importSymbolsStartIndex *sizeof(macho_nlist<P>)], _imports.data(), 
+	memcpy(&buffer[this->_writer._importSymbolsStartIndex *sizeof(macho_nlist<P>)], _imports.data(),
 												this->_writer._importSymbolsCount*sizeof(macho_nlist<P>));
-#else // !DARLING
-	memcpy(&buffer[this->_writer._localSymbolsStartIndex*sizeof(macho_nlist<P>)], &_locals[0], 
-												this->_writer._localSymbolsCount*sizeof(macho_nlist<P>));
-	memcpy(&buffer[this->_writer._globalSymbolsStartIndex*sizeof(macho_nlist<P>)], &_globals[0],
-												this->_writer._globalSymbolsCount*sizeof(macho_nlist<P>));
-	memcpy(&buffer[this->_writer._importSymbolsStartIndex *sizeof(macho_nlist<P>)], &_imports[0], 
-												this->_writer._importSymbolsCount*sizeof(macho_nlist<P>));
-#endif // DARLING
 }
 
 
@@ -760,9 +780,10 @@ public:
 												RelocationsAtomAbstract(const Options& opts, ld::Internal& state, 
 																OutputFile& writer, const ld::Section& sect,
 																unsigned int pointerSize)
-													: ClassicLinkEditAtom(opts, state, writer, sect, pointerSize) { }
+													: ClassicLinkEditAtom(opts, state, writer, sect, pointerSize),
+													  _pointerSize(pointerSize) { }
 
-	virtual void							addPointerReloc(uint64_t addr, uint32_t symNum) = 0;
+	virtual void							addPointerReloc(uint64_t addr, uint32_t symNum, uint32_t length) = 0;
 	virtual void							addTextReloc(uint64_t addr, ld::Fixup::Kind k, uint64_t targetAddr, uint32_t symNum) = 0;
 	virtual void							addExternalPointerReloc(uint64_t addr, const ld::Atom*) = 0;
 	virtual void							addExternalCallSiteReloc(uint64_t addr, const ld::Atom*) = 0;
@@ -775,23 +796,26 @@ public:
 #endif
 															const ld::Atom* toTarget, uint64_t toAddend, 
 															const ld::Atom* fromTarget, uint64_t fromAddend) = 0;
+
+	uint32_t								pointerSize() const {
+		return _pointerSize;
+	}
+
 protected:
 	uint32_t								symbolIndex(const ld::Atom* atom) const;
 
+private:
+	uint32_t 								_pointerSize;
 };
 
 
 
 uint32_t RelocationsAtomAbstract::symbolIndex(const ld::Atom* atom) const
 {
-	std::map<const ld::Atom*, uint32_t>::iterator pos = this->_writer._atomToSymbolIndex.find(atom);
-	if ( pos != this->_writer._atomToSymbolIndex.end() )
-		return pos->second;
-	fprintf(stderr, "_atomToSymbolIndex content:\n");
-	for(std::map<const ld::Atom*, uint32_t>::iterator it = this->_writer._atomToSymbolIndex.begin(); it != this->_writer._atomToSymbolIndex.end(); ++it) {
-			fprintf(stderr, "%p(%s) => %d\n", it->first, it->first->name(), it->second);
-	}
-	throwf("internal error: atom not found in symbolIndex(%s)", atom->name());
+	if ( !atom->hasOutputSymbolIndex() )
+		throwf("internal error: atom is missing a symbolIndex(%s)", atom->name());
+
+	return atom->outputSymbolIndex();
 }
 
 
@@ -809,7 +833,7 @@ public:
 	// overrides of ClassicLinkEditAtom
 	virtual void								encode() {}
 	// overrides of RelocationsAtomAbstract
-	virtual void								addPointerReloc(uint64_t addr, uint32_t symNum);
+	virtual void								addPointerReloc(uint64_t addr, uint32_t symNum, uint32_t length);
 	virtual void								addExternalPointerReloc(uint64_t addr, const ld::Atom*) {}
 	virtual void								addExternalCallSiteReloc(uint64_t addr, const ld::Atom*) {}
 	virtual uint64_t							relocBaseAddress(ld::Internal& state);
@@ -856,17 +880,26 @@ uint64_t LocalRelocationsAtom<x86_64>::relocBaseAddress(ld::Internal& state)
 template <typename A>
 uint64_t LocalRelocationsAtom<A>::relocBaseAddress(ld::Internal& state)
 {
+	// <rdar://35164406> in -preload, aligned atoms can cause baseAddress and first section address to be different
+	if ( _options.outputKind() == Options::kPreload ) {
+		for (ld::Internal::FinalSection* sect : state.sections) {
+			if ( !sect->isSectionHidden() )
+				return sect->address;
+		}
+	}
+	
 	return _options.baseAddress();
 }
 
 template <typename A>
-void LocalRelocationsAtom<A>::addPointerReloc(uint64_t addr, uint32_t symNum)
+void LocalRelocationsAtom<A>::addPointerReloc(uint64_t addr, uint32_t symNum, uint32_t length)
 {
+	assert(length == 4 || length == 8);
 	macho_relocation_info<P> reloc;
 	reloc.set_r_address(addr);
 	reloc.set_r_symbolnum(symNum);
 	reloc.set_r_pcrel(false);
-	reloc.set_r_length();
+	reloc.set_r_length(length == 4 ? 2 : 3);
 	reloc.set_r_extern(false);
 	reloc.set_r_type(GENERIC_RELOC_VANILLA);
 	_relocs.push_back(reloc);
@@ -875,6 +908,7 @@ void LocalRelocationsAtom<A>::addPointerReloc(uint64_t addr, uint32_t symNum)
 template <typename A>
 void LocalRelocationsAtom<A>::addTextReloc(uint64_t addr, ld::Fixup::Kind kind, uint64_t targetAddr, uint32_t symNum)
 {
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 	macho_relocation_info<P> reloc1;
 	macho_relocation_info<P> reloc2;
 	switch ( kind ) {
@@ -921,6 +955,7 @@ void LocalRelocationsAtom<A>::addTextReloc(uint64_t addr, ld::Fixup::Kind kind, 
 		default:
 			break;
 	}
+#endif // SUPPORT_ARCH_ppc
 }
 
 
@@ -933,12 +968,7 @@ uint64_t LocalRelocationsAtom<A>::size() const
 template <typename A>
 void LocalRelocationsAtom<A>::copyRawContent(uint8_t buffer[]) const
 {
-#ifdef DARLING
-	// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 	memcpy(buffer, _relocs.data(), _relocs.size()*sizeof(macho_relocation_info<P>));
-#else // !DARLING
-	memcpy(buffer, &_relocs[0], _relocs.size()*sizeof(macho_relocation_info<P>));
-#endif // DARLING
 }
 
 
@@ -960,7 +990,7 @@ public:
 	// overrides of ClassicLinkEditAtom
 	virtual void								encode() {}
 	// overrides of RelocationsAtomAbstract
-	virtual void								addPointerReloc(uint64_t addr, uint32_t symNum) {}
+	virtual void								addPointerReloc(uint64_t addr, uint32_t symNum, uint32_t length) {}
 	virtual void								addTextReloc(uint64_t addr, ld::Fixup::Kind k, uint64_t targetAddr, uint32_t symNum) {}
 	virtual void								addExternalPointerReloc(uint64_t addr, const ld::Atom*);
 	virtual void								addExternalCallSiteReloc(uint64_t addr, const ld::Atom*);
@@ -1053,19 +1083,33 @@ uint64_t ExternalRelocationsAtom<A>::size() const
 #if SUPPORT_ARCH_arm64
 template <> uint32_t ExternalRelocationsAtom<arm64>::pointerReloc() { return ARM64_RELOC_UNSIGNED; }
 #endif
+#if SUPPORT_ARCH_arm64_32
+template <> uint32_t ExternalRelocationsAtom<arm64_32>::pointerReloc() { return ARM64_RELOC_UNSIGNED; }
+#endif
 #if SUPPORT_ARCH_arm_any
 template <> uint32_t ExternalRelocationsAtom<arm>::pointerReloc() { return ARM_RELOC_VANILLA; }
 #endif
 template <> uint32_t ExternalRelocationsAtom<x86>::pointerReloc() { return GENERIC_RELOC_VANILLA; }
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <> uint32_t ExternalRelocationsAtom<ppc>::pointerReloc() { return PPC_RELOC_VANILLA; }
+#endif // SUPPORT_ARCH_ppc
 template <> uint32_t ExternalRelocationsAtom<x86_64>::pointerReloc() { return X86_64_RELOC_UNSIGNED; }
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <> uint32_t ExternalRelocationsAtom<ppc64>::pointerReloc() { return PPC_RELOC_VANILLA; }
+#endif // SUPPORT_ARCH_ppc
 
+template <> uint32_t ExternalRelocationsAtom<riscv32>::pointerReloc() {
+	assert(0 && "external pointer reloc not implemented");
+	return 0;
+}
 
 template <> uint32_t ExternalRelocationsAtom<x86_64>::callReloc() { return X86_64_RELOC_BRANCH; }
 template <> uint32_t ExternalRelocationsAtom<x86>::callReloc() { return GENERIC_RELOC_VANILLA; }
 #if SUPPORT_ARCH_arm64
 template <> uint32_t ExternalRelocationsAtom<arm64>::callReloc() { return ARM64_RELOC_BRANCH26; }
+#endif
+#if SUPPORT_ARCH_arm64_32
+template <> uint32_t ExternalRelocationsAtom<arm64_32>::callReloc() { return ARM64_RELOC_BRANCH26; }
 #endif
 
 template <typename A> 
@@ -1124,7 +1168,7 @@ public:
 	// overrides of ClassicLinkEditAtom
 	virtual void								encode();
 	// overrides of RelocationsAtomAbstract
-	virtual void								addPointerReloc(uint64_t addr, uint32_t symNum) {}
+	virtual void								addPointerReloc(uint64_t addr, uint32_t symNum, uint32_t length) {}
 	virtual void								addTextReloc(uint64_t addr, ld::Fixup::Kind k, uint64_t targetAddr, uint32_t symNum) {}
 	virtual void								addExternalPointerReloc(uint64_t addr, const ld::Atom*) {}
 	virtual void								addExternalCallSiteReloc(uint64_t addr, const ld::Atom*) {}
@@ -1197,7 +1241,7 @@ void SectionRelocationsAtom<A>::copyRawContent(uint8_t buffer[]) const
 	uint32_t offset = 0;
 	for(typename std::vector<SectionAndEntries>::const_iterator it=_entriesBySection.begin(); it != _entriesBySection.end(); ++it) {
 		const SectionAndEntries& se = *it;
-		memcpy(&buffer[offset], &se.relocs[0], se.relocs.size()*sizeof(macho_relocation_info<P>));
+		memcpy(&buffer[offset], se.relocs.data(), se.relocs.size()*sizeof(macho_relocation_info<P>));
 		offset += (se.relocs.size() * sizeof(macho_relocation_info<P>));
 	}
 }
@@ -1825,6 +1869,7 @@ void SectionRelocationsAtom<arm64>::encodeSectionReloc(ld::Internal::FinalSectio
 				relocs.push_back(reloc2);
 			}
 			// fall into next case
+			[[clang::fallthrough]];
 		case ld::Fixup::kindStoreTargetAddressARM64Branch26:
 		case ld::Fixup::kindStoreARM64DtraceCallSiteNop:
 		case ld::Fixup::kindStoreARM64DtraceIsEnableSiteClear:
@@ -1849,6 +1894,7 @@ void SectionRelocationsAtom<arm64>::encodeSectionReloc(ld::Internal::FinalSectio
 				relocs.push_back(reloc2);
 			}
 			// fall into next case
+			[[clang::fallthrough]];
 		case ld::Fixup::kindStoreTargetAddressARM64Page21:
 			reloc1.set_r_address(address);
 			reloc1.set_r_symbolnum(symbolNum);
@@ -1871,7 +1917,9 @@ void SectionRelocationsAtom<arm64>::encodeSectionReloc(ld::Internal::FinalSectio
 				relocs.push_back(reloc2);
 			}
 			// fall into next case
+			[[clang::fallthrough]];
 		case ld::Fixup::kindStoreTargetAddressARM64PageOff12:
+		case ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad:
 			reloc1.set_r_address(address);
 			reloc1.set_r_symbolnum(symbolNum);
 			reloc1.set_r_pcrel(false);
@@ -2042,14 +2090,13 @@ void SectionRelocationsAtom<arm64>::encodeSectionReloc(ld::Internal::FinalSectio
 }
 #endif // SUPPORT_ARCH_arm64
 
+#if SUPPORT_ARCH_arm64_32
 template <>
-void SectionRelocationsAtom<ppc>::encodeSectionReloc(ld::Internal::FinalSection* sect,
+void SectionRelocationsAtom<arm64_32>::encodeSectionReloc(ld::Internal::FinalSection* sect, 
 													const Entry& entry, std::vector<macho_relocation_info<P> >& relocs)
 {
 	macho_relocation_info<P> reloc1;
 	macho_relocation_info<P> reloc2;
-	macho_scattered_relocation_info<P>* sreloc1 = (macho_scattered_relocation_info<P>*)&reloc1;
-	macho_scattered_relocation_info<P>* sreloc2 = (macho_scattered_relocation_info<P>*)&reloc2;
 	uint64_t address = entry.inAtom->finalAddress()+entry.offsetInAtom - sect->address;
 	bool external = entry.toTargetUsesExternalReloc;
 	uint32_t symbolNum = sectSymNum(external, entry.toTarget);
@@ -2057,260 +2104,224 @@ void SectionRelocationsAtom<ppc>::encodeSectionReloc(ld::Internal::FinalSection*
 	uint32_t fromSymbolNum = 0;
 	if ( entry.fromTarget != NULL ) {
 		fromExternal = entry.fromTargetUsesExternalReloc;
-		fromSymbolNum= sectSymNum(fromExternal, entry.fromTarget);
+		fromSymbolNum = sectSymNum(fromExternal, entry.fromTarget);
 	}
-	uint32_t toAddr;
-	uint32_t fromAddr;
-
+	
+	
 	switch ( entry.kind ) {
-
-		case ld::Fixup::kindStorePPCBranch24:
-		case ld::Fixup::kindStoreTargetAddressPPCBranch24:
-		case ld::Fixup::kindStorePPCDtraceCallSiteNop:
-		case ld::Fixup::kindStorePPCDtraceIsEnableSiteClear:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(true);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(PPC_RELOC_BR24);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
+		case ld::Fixup::kindStoreARM64Branch26:
+			if ( entry.toAddend != 0 ) {
+				assert(entry.toAddend < 0x400000);
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(entry.toAddend);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(2);
+				reloc2.set_r_extern(false);
+				reloc2.set_r_type(ARM64_RELOC_ADDEND);
+				relocs.push_back(reloc2);
 			}
-			else {
-				reloc1.set_r_address(address);
-				reloc1.set_r_symbolnum(symbolNum);
-				reloc1.set_r_pcrel(true);
-				reloc1.set_r_length(2);
-				reloc1.set_r_extern(external);
-				reloc1.set_r_type(PPC_RELOC_BR24);
+			// fall into next case
+			[[clang::fallthrough]];
+		case ld::Fixup::kindStoreTargetAddressARM64Branch26:
+		case ld::Fixup::kindStoreARM64DtraceCallSiteNop:
+		case ld::Fixup::kindStoreARM64DtraceIsEnableSiteClear:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(true);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(ARM64_RELOC_BRANCH26);
+			relocs.push_back(reloc1);
+			break;
+			
+		case ld::Fixup::kindStoreARM64Page21:
+			if ( entry.toAddend != 0 ) {
+				assert(entry.toAddend < 0x400000);
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(entry.toAddend);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(2);
+				reloc2.set_r_extern(false);
+				reloc2.set_r_type(ARM64_RELOC_ADDEND);
+				relocs.push_back(reloc2);
 			}
+			// fall into next case
+			[[clang::fallthrough]];
+		case ld::Fixup::kindStoreTargetAddressARM64Page21:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(true);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(ARM64_RELOC_PAGE21);
 			relocs.push_back(reloc1);
 			break;
 
-		case ld::Fixup::kindStorePPCBranch14:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(true);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(PPC_RELOC_BR14);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
+		case ld::Fixup::kindStoreARM64PageOff12:
+			if ( entry.toAddend != 0 ) {
+				assert(entry.toAddend < 0x400000);
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(entry.toAddend);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(2);
+				reloc2.set_r_extern(false);
+				reloc2.set_r_type(ARM64_RELOC_ADDEND);
+				relocs.push_back(reloc2);
 			}
-			else {
-				reloc1.set_r_address(address);
-				reloc1.set_r_symbolnum(symbolNum);
-				reloc1.set_r_pcrel(true);
-				reloc1.set_r_length(2);
-				reloc1.set_r_extern(external);
-				reloc1.set_r_type(PPC_RELOC_BR14);
-			}
+			// fall into next case
+			[[clang::fallthrough]];
+		case ld::Fixup::kindStoreTargetAddressARM64PageOff12:
+		case ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(false);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(ARM64_RELOC_PAGEOFF12);
 			relocs.push_back(reloc1);
 			break;
 
-		case ld::Fixup::kindStoreBigEndian32:
-		case ld::Fixup::kindStoreTargetAddressBigEndian32:
+		case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPage21:
+		case ld::Fixup::kindStoreARM64GOTLoadPage21:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(true);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(ARM64_RELOC_GOT_LOAD_PAGE21);
+			relocs.push_back(reloc1);
+			break;
+
+		case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPageOff12:
+		case ld::Fixup::kindStoreARM64GOTLoadPageOff12:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(false);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(ARM64_RELOC_GOT_LOAD_PAGEOFF12);
+			relocs.push_back(reloc1);
+			break;
+
+		case ld::Fixup::kindStoreARM64TLVPLoadPageOff12:
+		case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadPageOff12:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(false);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(ARM64_RELOC_TLVP_LOAD_PAGEOFF12);
+			relocs.push_back(reloc1);
+			break;
+
+		case ld::Fixup::kindStoreARM64TLVPLoadPage21:
+		case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadPage21:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(true);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(ARM64_RELOC_TLVP_LOAD_PAGE21);
+			relocs.push_back(reloc1);
+			break;
+
+		case ld::Fixup::kindStoreLittleEndian64:
+		case ld::Fixup::kindStoreTargetAddressLittleEndian64:
 			if ( entry.fromTarget != NULL ) {
 				// this is a pointer-diff
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(2);
-				if ( entry.toTarget->scope() == ld::Atom::scopeTranslationUnit )
-					sreloc1->set_r_type(PPC_RELOC_LOCAL_SECTDIFF);
-				else
-					sreloc1->set_r_type(PPC_RELOC_SECTDIFF);
-				sreloc1->set_r_address(address);
-				if ( entry.toTarget == entry.inAtom )
-					sreloc1->set_r_value(entry.toTarget->finalAddress()+entry.toAddend);
-				else
-					sreloc1->set_r_value(entry.toTarget->finalAddress());
-				sreloc2->set_r_scattered(true);
-				sreloc2->set_r_pcrel(false);
-				sreloc2->set_r_length(2);
-				sreloc2->set_r_type(PPC_RELOC_PAIR);
-				sreloc2->set_r_address(0);
-				if ( entry.fromTarget == entry.inAtom ) {
-					if ( entry.fromAddend > entry.fromTarget->size() )
-						sreloc2->set_r_value(entry.fromTarget->finalAddress()+entry.offsetInAtom);
-					else
-						sreloc2->set_r_value(entry.fromTarget->finalAddress()+entry.fromAddend);
-				}
-				else
-					sreloc2->set_r_value(entry.fromTarget->finalAddress());
-				relocs.push_back(reloc1);
+				reloc1.set_r_address(address);
+				reloc1.set_r_symbolnum(symbolNum);
+				reloc1.set_r_pcrel(false);
+				reloc1.set_r_length(3);
+				reloc1.set_r_extern(external);
+				reloc1.set_r_type(ARM64_RELOC_UNSIGNED);
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(fromSymbolNum);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(3);
+				reloc2.set_r_extern(fromExternal);
+				reloc2.set_r_type(ARM64_RELOC_SUBTRACTOR);
 				relocs.push_back(reloc2);
+				relocs.push_back(reloc1);
 			}
 			else {
 				// regular pointer
-				if ( !external && (entry.toAddend != 0) ) {
-					// use scattered reloc is target offset is non-zero
-					sreloc1->set_r_scattered(true);
-					sreloc1->set_r_pcrel(false);
-					sreloc1->set_r_length(2);
-					sreloc1->set_r_type(GENERIC_RELOC_VANILLA);
-					sreloc1->set_r_address(address);
-					sreloc1->set_r_value(entry.toTarget->finalAddress());
-				}
-				else {
-					reloc1.set_r_address(address);
-					reloc1.set_r_symbolnum(symbolNum);
-					reloc1.set_r_pcrel(false);
-					reloc1.set_r_length(2);
-					reloc1.set_r_extern(external);
-					reloc1.set_r_type(GENERIC_RELOC_VANILLA);
-				}
+				reloc1.set_r_address(address);
+				reloc1.set_r_symbolnum(symbolNum);
+				reloc1.set_r_pcrel(false);
+				reloc1.set_r_length(3);
+				reloc1.set_r_extern(external);
+				reloc1.set_r_type(ARM64_RELOC_UNSIGNED);
 				relocs.push_back(reloc1);
 			}
 			break;
 
-		case ld::Fixup::kindStorePPCAbsLow14:
-		case ld::Fixup::kindStorePPCAbsLow16:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(entry.kind==ld::Fixup::kindStorePPCAbsLow16 ? PPC_RELOC_LO16 : PPC_RELOC_LO14);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
-			}
-			else {
+		case ld::Fixup::kindStoreLittleEndian32:
+		case ld::Fixup::kindStoreTargetAddressLittleEndian32:
+			if ( entry.fromTarget != NULL ) {
+				// this is a pointer-diff
 				reloc1.set_r_address(address);
 				reloc1.set_r_symbolnum(symbolNum);
 				reloc1.set_r_pcrel(false);
 				reloc1.set_r_length(2);
 				reloc1.set_r_extern(external);
-				reloc1.set_r_type(entry.kind==ld::Fixup::kindStorePPCAbsLow16 ? PPC_RELOC_LO16 : PPC_RELOC_LO14);
-			}
-			if ( external )
-				reloc2.set_r_address(entry.toAddend >> 16);
-			else
-				reloc2.set_r_address((entry.toTarget->finalAddress()+entry.toAddend) >> 16);
-			reloc2.set_r_symbolnum(0);
-			reloc2.set_r_pcrel(false);
-			reloc2.set_r_length(2);
-			reloc2.set_r_extern(false);
-			reloc2.set_r_type(PPC_RELOC_PAIR);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
-
-		case ld::Fixup::kindStorePPCAbsHigh16:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(PPC_RELOC_HI16);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
+				reloc1.set_r_type(ARM64_RELOC_UNSIGNED);
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(fromSymbolNum);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(2);
+				reloc2.set_r_extern(fromExternal);
+				reloc2.set_r_type(ARM64_RELOC_SUBTRACTOR);
+				relocs.push_back(reloc2);
+				relocs.push_back(reloc1);
 			}
 			else {
+				// regular pointer
 				reloc1.set_r_address(address);
 				reloc1.set_r_symbolnum(symbolNum);
 				reloc1.set_r_pcrel(false);
 				reloc1.set_r_length(2);
 				reloc1.set_r_extern(external);
-				reloc1.set_r_type(PPC_RELOC_HI16);
+				reloc1.set_r_type(ARM64_RELOC_UNSIGNED);
+				relocs.push_back(reloc1);
 			}
-			if ( external )
-				reloc2.set_r_address(entry.toAddend & 0x0000FFFF);
-			else
-				reloc2.set_r_address((entry.toTarget->finalAddress()+entry.toAddend) & 0x0000FFFF);
-			reloc2.set_r_symbolnum(0);
-			reloc2.set_r_pcrel(false);
-			reloc2.set_r_length(2);
-			reloc2.set_r_extern(false);
-			reloc2.set_r_type(PPC_RELOC_PAIR);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
 			break;
 
-		case ld::Fixup::kindStorePPCAbsHigh16AddLow:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(PPC_RELOC_HA16);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
-			}
-			else {
-				reloc1.set_r_address(address);
-				reloc1.set_r_symbolnum(symbolNum);
-				reloc1.set_r_pcrel(false);
-				reloc1.set_r_length(2);
-				reloc1.set_r_extern(external);
-				reloc1.set_r_type(PPC_RELOC_HA16);
-			}
-			if ( external )
-				reloc2.set_r_address(entry.toAddend & 0x0000FFFF);
-			else
-				reloc2.set_r_address((entry.toTarget->finalAddress()+entry.toAddend) & 0x0000FFFF);
-			reloc2.set_r_symbolnum(0);
-			reloc2.set_r_pcrel(false);
-			reloc2.set_r_length(2);
-			reloc2.set_r_extern(false);
-			reloc2.set_r_type(PPC_RELOC_PAIR);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
+		case ld::Fixup::kindStoreARM64PointerToGOT32:
+            reloc1.set_r_address(address);
+            reloc1.set_r_symbolnum(symbolNum);
+            reloc1.set_r_pcrel(false);
+            reloc1.set_r_length(2);
+            reloc1.set_r_extern(external);
+            reloc1.set_r_type(ARM64_RELOC_POINTER_TO_GOT);
+            relocs.push_back(reloc1);
+            break;
 
-		case ld::Fixup::kindStorePPCPicLow14:
-		case ld::Fixup::kindStorePPCPicLow16:
-			fromAddr = entry.fromTarget->finalAddress() + entry.fromAddend;
-			toAddr = entry.toTarget->finalAddress() + entry.toAddend;
-			sreloc1->set_r_scattered(true);
-			sreloc1->set_r_pcrel(false);
-			sreloc1->set_r_length(2);
-			sreloc1->set_r_type(entry.kind == ld::Fixup::kindStorePPCPicLow16 ? PPC_RELOC_LO16_SECTDIFF : PPC_RELOC_LO14_SECTDIFF);
-			sreloc1->set_r_address(address);
-			sreloc1->set_r_value(entry.toTarget->finalAddress());
-			sreloc2->set_r_scattered(true);
-			sreloc2->set_r_pcrel(false);
-			sreloc2->set_r_length(2);
-			sreloc2->set_r_type(PPC_RELOC_PAIR);
-			sreloc2->set_r_address(((toAddr-fromAddr) >> 16) & 0xFFFF);
-			sreloc2->set_r_value(fromAddr);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
-
-		case ld::Fixup::kindStorePPCPicHigh16AddLow:
-			fromAddr = entry.fromTarget->finalAddress() + entry.fromAddend;
-			toAddr = entry.toTarget->finalAddress() + entry.toAddend;
-			sreloc1->set_r_scattered(true);
-			sreloc1->set_r_pcrel(false);
-			sreloc1->set_r_length(2);
-			sreloc1->set_r_type(PPC_RELOC_HA16_SECTDIFF);
-			sreloc1->set_r_address(address);
-			sreloc1->set_r_value(entry.toTarget->finalAddress());
-			sreloc2->set_r_scattered(true);
-			sreloc2->set_r_pcrel(false);
-			sreloc2->set_r_length(2);
-			sreloc2->set_r_type(PPC_RELOC_PAIR);
-			sreloc2->set_r_address((toAddr-fromAddr) & 0xFFFF);
-			sreloc2->set_r_value(fromAddr);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
+		case ld::Fixup::kindStoreARM64PCRelToGOT:
+            reloc1.set_r_address(address);
+            reloc1.set_r_symbolnum(symbolNum);
+            reloc1.set_r_pcrel(true);
+            reloc1.set_r_length(2);
+            reloc1.set_r_extern(external);
+            reloc1.set_r_type(ARM64_RELOC_POINTER_TO_GOT);
+            relocs.push_back(reloc1);
+            break;
 
 		default:
-			assert(0 && "need to handle -r reloc");
-
+			assert(0 && "need to handle arm64 -r reloc");
+		
 	}
-}
 
+}
+#endif // SUPPORT_ARCH_arm64_32
+
+#if SUPPORT_ARCH_riscv32
 template <>
-void SectionRelocationsAtom<ppc64>::encodeSectionReloc(ld::Internal::FinalSection* sect,
-													const Entry& entry, std::vector<macho_relocation_info<P> >& relocs)
+void SectionRelocationsAtom<riscv32>::encodeSectionReloc(ld::Internal::FinalSection* sect,
+														  const Entry& entry, std::vector<macho_relocation_info<P> >& relocs)
 {
 	macho_relocation_info<P> reloc1;
 	macho_relocation_info<P> reloc2;
-	macho_scattered_relocation_info<P>* sreloc1 = (macho_scattered_relocation_info<P>*)&reloc1;
-	macho_scattered_relocation_info<P>* sreloc2 = (macho_scattered_relocation_info<P>*)&reloc2;
 	uint64_t address = entry.inAtom->finalAddress()+entry.offsetInAtom - sect->address;
 	bool external = entry.toTargetUsesExternalReloc;
 	uint32_t symbolNum = sectSymNum(external, entry.toTarget);
@@ -2318,306 +2329,126 @@ void SectionRelocationsAtom<ppc64>::encodeSectionReloc(ld::Internal::FinalSectio
 	uint32_t fromSymbolNum = 0;
 	if ( entry.fromTarget != NULL ) {
 		fromExternal = entry.fromTargetUsesExternalReloc;
-		fromSymbolNum= sectSymNum(fromExternal, entry.fromTarget);
+		fromSymbolNum = sectSymNum(fromExternal, entry.fromTarget);
 	}
-	uint32_t toAddr;
-	uint32_t fromAddr;
 
 	switch ( entry.kind ) {
-
-		case ld::Fixup::kindStorePPCBranch24:
-		case ld::Fixup::kindStoreTargetAddressPPCBranch24:
-		case ld::Fixup::kindStorePPCDtraceCallSiteNop:
-		case ld::Fixup::kindStorePPCDtraceIsEnableSiteClear:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(true);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(PPC_RELOC_BR24);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
-			}
-			else {
-				reloc1.set_r_address(address);
-				reloc1.set_r_symbolnum(symbolNum);
-				reloc1.set_r_pcrel(true);
-				reloc1.set_r_length(2);
-				reloc1.set_r_extern(external);
-				reloc1.set_r_type(PPC_RELOC_BR24);
-			}
-			relocs.push_back(reloc1);
-			break;
-
-		case ld::Fixup::kindStorePPCBranch14:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(true);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(PPC_RELOC_BR14);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
-			}
-			else {
-				reloc1.set_r_address(address);
-				reloc1.set_r_symbolnum(symbolNum);
-				reloc1.set_r_pcrel(true);
-				reloc1.set_r_length(2);
-				reloc1.set_r_extern(external);
-				reloc1.set_r_type(PPC_RELOC_BR14);
-			}
-			relocs.push_back(reloc1);
-			break;
-
-		case ld::Fixup::kindStoreBigEndian32:
-		case ld::Fixup::kindStoreTargetAddressBigEndian32:
-			if ( entry.fromTarget != NULL ) {
-				// this is a pointer-diff
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(2);
-				if ( entry.toTarget->scope() == ld::Atom::scopeTranslationUnit )
-					sreloc1->set_r_type(PPC_RELOC_LOCAL_SECTDIFF);
-				else
-					sreloc1->set_r_type(PPC_RELOC_SECTDIFF);
-				sreloc1->set_r_address(address);
-				if ( entry.toTarget == entry.inAtom )
-					sreloc1->set_r_value(entry.toTarget->finalAddress()+entry.toAddend);
-				else
-					sreloc1->set_r_value(entry.toTarget->finalAddress());
-				sreloc2->set_r_scattered(true);
-				sreloc2->set_r_pcrel(false);
-				sreloc2->set_r_length(2);
-				sreloc2->set_r_type(PPC_RELOC_PAIR);
-				sreloc2->set_r_address(0);
-				if ( entry.fromTarget == entry.inAtom ) {
-					if ( entry.fromAddend > entry.fromTarget->size() )
-						sreloc2->set_r_value(entry.fromTarget->finalAddress()+entry.offsetInAtom);
-					else
-						sreloc2->set_r_value(entry.fromTarget->finalAddress()+entry.fromAddend);
-				}
-				else
-					sreloc2->set_r_value(entry.fromTarget->finalAddress());
-				relocs.push_back(reloc1);
+		case ld::Fixup::kindStoreRISCVBranch20:
+			if ( entry.toAddend != 0 ) {
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(entry.toAddend);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(2);
+				reloc2.set_r_extern(false);
+				reloc2.set_r_type(RISCV_RELOC_ADDEND);
 				relocs.push_back(reloc2);
 			}
-			else {
-				// regular pointer
-				if ( !external && (entry.toAddend != 0) ) {
-					// use scattered reloc is target offset is non-zero
-					sreloc1->set_r_scattered(true);
-					sreloc1->set_r_pcrel(false);
-					sreloc1->set_r_length(2);
-					sreloc1->set_r_type(GENERIC_RELOC_VANILLA);
-					sreloc1->set_r_address(address);
-					sreloc1->set_r_value(entry.toTarget->finalAddress());
-				}
-				else {
-					reloc1.set_r_address(address);
-					reloc1.set_r_symbolnum(symbolNum);
-					reloc1.set_r_pcrel(false);
-					reloc1.set_r_length(2);
-					reloc1.set_r_extern(external);
-					reloc1.set_r_type(GENERIC_RELOC_VANILLA);
-				}
-				relocs.push_back(reloc1);
-			}
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(true);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(RISCV_RELOC_BRANCH20);
+			relocs.push_back(reloc1);
 			break;
 
-		case ld::Fixup::kindStoreBigEndian64:
-		case ld::Fixup::kindStoreTargetAddressBigEndian64:
-			if ( entry.fromTarget != NULL ) {
-				// this is a pointer-diff
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(3);
-				if ( entry.toTarget->scope() == ld::Atom::scopeTranslationUnit )
-					sreloc1->set_r_type(PPC_RELOC_LOCAL_SECTDIFF);
-				else
-					sreloc1->set_r_type(PPC_RELOC_SECTDIFF);
-				sreloc1->set_r_address(address);
-				if ( entry.toTarget == entry.inAtom )
-					sreloc1->set_r_value(entry.toTarget->finalAddress()+entry.toAddend);
-				else
-					sreloc1->set_r_value(entry.toTarget->finalAddress());
-				sreloc2->set_r_scattered(true);
-				sreloc2->set_r_pcrel(false);
-				sreloc2->set_r_length(3);
-				sreloc2->set_r_type(PPC_RELOC_PAIR);
-				sreloc2->set_r_address(0);
-				if ( entry.fromTarget == entry.inAtom ) {
-					if ( entry.fromAddend > entry.fromTarget->size() )
-						sreloc2->set_r_value(entry.fromTarget->finalAddress()+entry.offsetInAtom);
-					else
-						sreloc2->set_r_value(entry.fromTarget->finalAddress()+entry.fromAddend);
-				}
-				else
-					sreloc2->set_r_value(entry.fromTarget->finalAddress());
-				relocs.push_back(reloc1);
+		case ld::Fixup::kindStoreRISCVhi20:
+		case ld::Fixup::kindStoreRISCVhi20PCRel:
+			if ( entry.toAddend != 0 ) {
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(entry.toAddend);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(2);
+				reloc2.set_r_extern(false);
+				reloc2.set_r_type(RISCV_RELOC_ADDEND);
 				relocs.push_back(reloc2);
 			}
-			else {
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(ld::Fixup::kindStoreRISCVhi20PCRel == entry.kind);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(RISCV_RELOC_HI20);
+			relocs.push_back(reloc1);
+			break;
+
+		case ld::Fixup::kindStoreRISCVlo12:
+		case ld::Fixup::kindStoreRISCVlo12PCRel:
+			if ( entry.toAddend != 0 ) {
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(entry.toAddend);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(2);
+				reloc2.set_r_extern(false);
+				reloc2.set_r_type(RISCV_RELOC_ADDEND);
+				relocs.push_back(reloc2);
+			}
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(ld::Fixup::kindStoreRISCVlo12PCRel == entry.kind);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(true);
+			reloc1.set_r_type(RISCV_RELOC_LO12);
+			relocs.push_back(reloc1);
+			break;
+
+		case ld::Fixup::kindStoreRISCVhi20GOT:
+		case ld::Fixup::kindStoreRISCVhi20PCRelGOT:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(ld::Fixup::kindStoreRISCVhi20PCRelGOT == entry.kind);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(external);
+			reloc1.set_r_type(RISCV_RELOC_HI20_GOT);
+			relocs.push_back(reloc1);
+			break;
+
+		case ld::Fixup::kindStoreRISCVlo12GOT:
+		case ld::Fixup::kindStoreRISCVlo12PCRelGOT:
+			reloc1.set_r_address(address);
+			reloc1.set_r_symbolnum(symbolNum);
+			reloc1.set_r_pcrel(ld::Fixup::kindStoreRISCVlo12PCRelGOT == entry.kind);
+			reloc1.set_r_length(2);
+			reloc1.set_r_extern(true);
+			reloc1.set_r_type(RISCV_RELOC_LO12_GOT);
+			relocs.push_back(reloc1);
+			break;
+
+		case ld::Fixup::kindStoreLittleEndian32:
+		case ld::Fixup::kindStoreTargetAddressLittleEndian32:
+			if ( entry.fromTarget != NULL ) {
+				// this is a pointer-diff
+				reloc1.set_r_address(address);
+				reloc1.set_r_symbolnum(symbolNum);
+				reloc1.set_r_pcrel(false);
+				reloc1.set_r_length(2);
+				reloc1.set_r_extern(external);
+				reloc1.set_r_type(RISCV_RELOC_UNSIGNED);
+				reloc2.set_r_address(address);
+				reloc2.set_r_symbolnum(fromSymbolNum);
+				reloc2.set_r_pcrel(false);
+				reloc2.set_r_length(2);
+				reloc2.set_r_extern(fromExternal);
+				reloc2.set_r_type(RISCV_RELOC_SUBTRACTOR);
+				relocs.push_back(reloc2);
+				relocs.push_back(reloc1);
+			} else {
 				// regular pointer
-				if ( !external && (entry.toAddend != 0) ) {
-					// use scattered reloc is target offset is non-zero
-					sreloc1->set_r_scattered(true);
-					sreloc1->set_r_pcrel(false);
-					sreloc1->set_r_length(3);
-					sreloc1->set_r_type(GENERIC_RELOC_VANILLA);
-					sreloc1->set_r_address(address);
-					sreloc1->set_r_value(entry.toTarget->finalAddress());
-				}
-				else {
-					reloc1.set_r_address(address);
-					reloc1.set_r_symbolnum(symbolNum);
-					reloc1.set_r_pcrel(false);
-					reloc1.set_r_length(3);
-					reloc1.set_r_extern(external);
-					reloc1.set_r_type(GENERIC_RELOC_VANILLA);
-				}
+				reloc1.set_r_address(address);
+				reloc1.set_r_symbolnum(symbolNum);
+				reloc1.set_r_pcrel(false);
+				reloc1.set_r_length(2);
+				reloc1.set_r_extern(external);
+				reloc1.set_r_type(RISCV_RELOC_UNSIGNED);
 				relocs.push_back(reloc1);
 			}
 			break;
-
-		case ld::Fixup::kindStorePPCAbsLow14:
-		case ld::Fixup::kindStorePPCAbsLow16:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(entry.kind==ld::Fixup::kindStorePPCAbsLow16 ? PPC_RELOC_LO16 : PPC_RELOC_LO14);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
-			}
-			else {
-				reloc1.set_r_address(address);
-				reloc1.set_r_symbolnum(symbolNum);
-				reloc1.set_r_pcrel(false);
-				reloc1.set_r_length(2);
-				reloc1.set_r_extern(external);
-				reloc1.set_r_type(entry.kind==ld::Fixup::kindStorePPCAbsLow16 ? PPC_RELOC_LO16 : PPC_RELOC_LO14);
-			}
-			if ( external )
-				reloc2.set_r_address(entry.toAddend >> 16);
-			else
-				reloc2.set_r_address((entry.toTarget->finalAddress()+entry.toAddend) >> 16);
-			reloc2.set_r_symbolnum(0);
-			reloc2.set_r_pcrel(false);
-			reloc2.set_r_length(2);
-			reloc2.set_r_extern(false);
-			reloc2.set_r_type(PPC_RELOC_PAIR);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
-
-		case ld::Fixup::kindStorePPCAbsHigh16:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(PPC_RELOC_HI16);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
-			}
-			else {
-				reloc1.set_r_address(address);
-				reloc1.set_r_symbolnum(symbolNum);
-				reloc1.set_r_pcrel(false);
-				reloc1.set_r_length(2);
-				reloc1.set_r_extern(external);
-				reloc1.set_r_type(PPC_RELOC_HI16);
-			}
-			if ( external )
-				reloc2.set_r_address(entry.toAddend & 0x0000FFFF);
-			else
-				reloc2.set_r_address((entry.toTarget->finalAddress()+entry.toAddend) & 0x0000FFFF);
-			reloc2.set_r_symbolnum(0);
-			reloc2.set_r_pcrel(false);
-			reloc2.set_r_length(2);
-			reloc2.set_r_extern(false);
-			reloc2.set_r_type(PPC_RELOC_PAIR);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
-
-		case ld::Fixup::kindStorePPCAbsHigh16AddLow:
-			if ( !external && (entry.toAddend != 0) ) {
-				// use scattered reloc if target offset is non-zero
-				sreloc1->set_r_scattered(true);
-				sreloc1->set_r_pcrel(false);
-				sreloc1->set_r_length(2);
-				sreloc1->set_r_type(PPC_RELOC_HA16);
-				sreloc1->set_r_address(address);
-				sreloc1->set_r_value(entry.toTarget->finalAddress());
-			}
-			else {
-				reloc1.set_r_address(address);
-				reloc1.set_r_symbolnum(symbolNum);
-				reloc1.set_r_pcrel(false);
-				reloc1.set_r_length(2);
-				reloc1.set_r_extern(external);
-				reloc1.set_r_type(PPC_RELOC_HA16);
-			}
-			if ( external )
-				reloc2.set_r_address(entry.toAddend & 0x0000FFFF);
-			else
-				reloc2.set_r_address((entry.toTarget->finalAddress()+entry.toAddend) & 0x0000FFFF);
-			reloc2.set_r_symbolnum(0);
-			reloc2.set_r_pcrel(false);
-			reloc2.set_r_length(2);
-			reloc2.set_r_extern(false);
-			reloc2.set_r_type(PPC_RELOC_PAIR);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
-
-		case ld::Fixup::kindStorePPCPicLow14:
-		case ld::Fixup::kindStorePPCPicLow16:
-			fromAddr = entry.fromTarget->finalAddress() + entry.fromAddend;
-			toAddr = entry.toTarget->finalAddress() + entry.toAddend;
-			sreloc1->set_r_scattered(true);
-			sreloc1->set_r_pcrel(false);
-			sreloc1->set_r_length(2);
-			sreloc1->set_r_type(entry.kind == ld::Fixup::kindStorePPCPicLow16 ? PPC_RELOC_LO16_SECTDIFF : PPC_RELOC_LO14_SECTDIFF);
-			sreloc1->set_r_address(address);
-			sreloc1->set_r_value(entry.toTarget->finalAddress());
-			sreloc2->set_r_scattered(true);
-			sreloc2->set_r_pcrel(false);
-			sreloc2->set_r_length(2);
-			sreloc2->set_r_type(PPC_RELOC_PAIR);
-			sreloc2->set_r_address(((toAddr-fromAddr) >> 16) & 0xFFFF);
-			sreloc2->set_r_value(fromAddr);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
-
-		case ld::Fixup::kindStorePPCPicHigh16AddLow:
-			fromAddr = entry.fromTarget->finalAddress() + entry.fromAddend;
-			toAddr = entry.toTarget->finalAddress() + entry.toAddend;
-			sreloc1->set_r_scattered(true);
-			sreloc1->set_r_pcrel(false);
-			sreloc1->set_r_length(2);
-			sreloc1->set_r_type(PPC_RELOC_HA16_SECTDIFF);
-			sreloc1->set_r_address(address);
-			sreloc1->set_r_value(entry.toTarget->finalAddress());
-			sreloc2->set_r_scattered(true);
-			sreloc2->set_r_pcrel(false);
-			sreloc2->set_r_length(2);
-			sreloc2->set_r_type(PPC_RELOC_PAIR);
-			sreloc2->set_r_address((toAddr-fromAddr) & 0xFFFF);
-			sreloc2->set_r_value(fromAddr);
-			relocs.push_back(reloc1);
-			relocs.push_back(reloc2);
-			break;
-
 		default:
-			assert(0 && "need to handle -r reloc");
+			assert(0 && "need to handle risc-v -r reloc");
 
 	}
 }
+#endif
 
 template <typename A>
 void SectionRelocationsAtom<A>::addSectionReloc(ld::Internal::FinalSection*	sect, ld::Fixup::Kind kind, 
@@ -2737,14 +2568,10 @@ ld::Section IndirectSymbolTableAtom<A>::_s_section("__LINKEDIT", "__ind_sym_tab"
 template <typename A>
 uint32_t IndirectSymbolTableAtom<A>::symbolIndex(const ld::Atom* atom)
 {
-	std::map<const ld::Atom*, uint32_t>::iterator pos = this->_writer._atomToSymbolIndex.find(atom);
-	if ( pos != this->_writer._atomToSymbolIndex.end() )
-		return pos->second;
-	//fprintf(stderr, "_atomToSymbolIndex content:\n");
-	//for(std::map<const ld::Atom*, uint32_t>::iterator it = this->_writer._atomToSymbolIndex.begin(); it != this->_writer._atomToSymbolIndex.end(); ++it) {
-	//		fprintf(stderr, "%p(%s) => %d\n", it->first, it->first->name(), it->second);
-	//}
-	throwf("internal error: atom not found in symbolIndex(%s)", atom->name());
+	if ( !atom->hasOutputSymbolIndex() )
+		throwf("internal error: atom is missing a symbolIndex(%s)", atom->name());
+
+	return atom->outputSymbolIndex();
 }
 
 template <typename A>
@@ -2825,7 +2652,7 @@ uint32_t IndirectSymbolTableAtom<A>::symIndexOfNonLazyPointerAtom(const ld::Atom
 						// dyld needs to bind nlpointer to global weak def
 						return symbolIndex(target);
 					}
-					else if ( _options.nameSpace() != Options::kTwoLevelNameSpace ) {
+					else if ( (_options.nameSpace() != Options::kTwoLevelNameSpace) || _options.interposable(target->name())) {
 						// dyld needs to bind nlpointer to global def linked for flat namespace
 						return symbolIndex(target);
 					}
@@ -2843,11 +2670,6 @@ uint32_t IndirectSymbolTableAtom<A>::symIndexOfNonLazyPointerAtom(const ld::Atom
 				break;
 			case ld::Atom::definitionProxy:
 				// dyld needs to bind nlpointer to something in another dylib
-				{
-					const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(target->file());
-					if ( (dylib != NULL) && dylib->willBeLazyLoadedDylib() )
-						throwf("illegal data reference to %s in lazy loaded dylib %s", target->name(), dylib->path());
-				}
 				return symbolIndex(target);
 		}
 	}

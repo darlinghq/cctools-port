@@ -6,6 +6,13 @@
 #endif
 
 #ifdef __cplusplus
+#if !__has_include(<string_view>)
+//#warning does this really work as expected?
+#define string_view string
+#endif
+#endif
+
+#ifdef __cplusplus
 extern "C" {
 #endif
 
@@ -29,6 +36,8 @@ typedef Dl_info dl_info;
 #ifndef __APPLE__
 typedef char uuid_string_t__[37];
 #define uuid_string_t uuid_string_t__
+#include <unistd.h>
+#define vm_page_size sysconf(_SC_PAGESIZE)
 #endif
 
 int _NSGetExecutablePath(char *path, unsigned int *size);
