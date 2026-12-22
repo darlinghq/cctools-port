@@ -2744,7 +2744,8 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 static bool chainedFixupAddendFitsInline(uint64_t accumulator, uint16_t chainedPointerFormat) {
 	switch (chainedPointerFormat) {
 		case DYLD_CHAINED_PTR_ARM64E:
-			return (accumulator <= 0x80000);
+			// 19-bit field that dyld sign-extends
+			return ((int64_t)accumulator >= -0x40000) && ((int64_t)accumulator < 0x40000);
 		case DYLD_CHAINED_PTR_64:
 			return (accumulator <= 255);
 		case DYLD_CHAINED_PTR_32:
