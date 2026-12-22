@@ -397,55 +397,11 @@ AC_CHECK_LIB([BlocksRuntime], [_Block_release], [BLOCKS_RUNTIME_LIB=-lBlocksRunt
   ])
 AC_SUBST(BLOCKS_RUNTIME_LIB)
 
-### Check for dispatch library ###
+### libdispatch is replaced by a serial header, so it is not a dependency ###
 
-AC_ARG_WITH([libdispatch],
-    AS_HELP_STRING([--with-libdispatch],
-                  [path to the dispatch library]),
-    [LIBDISPATCH_DIR=$with_libdispatch], [LIBDISPATCH_DIR=""])
-
-if test "x$LIBDISPATCH_DIR" = "xno"; then
-  LIBDISPATCH_DIR=""
-fi
-
-if test "x$LIBDISPATCH_DIR" != "x"; then
-  CXXFLAGS="$CXXFLAGS -isystem $LIBDISPATCH_DIR/include"
-  CPPFLAGS="$CPPFLAGS -isystem $LIBDISPATCH_DIR/include"
-  test -d "$LIBDISPATCH_DIR/lib" && LDFLAGS="$LDFLAGS -L$LIBDISPATCH_DIR/lib"
-  test -d "$LIBDISPATCH_DIR/lib64" && LDFLAGS="$LDFLAGS -L$LIBDISPATCH_DIR/lib64"
-  test -d "$LIBDISPATCH_DIR/lib32" && LDFLAGS="$LDFLAGS -L$LIBDISPATCH_DIR/lib32"
-  if test "x$rpathlink" = "xyes"; then
-    LIBDISPATCH_RPATH="-Wl,-rpath,$LIBDISPATCH_DIR/lib,--enable-new-dtags"
-    LIBDISPATCH_RPATH="$LIBDISPATCH_RPATH -Wl,-rpath,$LIBDISPATCH_DIR/lib64,--enable-new-dtags"
-    LIBDISPATCH_RPATH="$LIBDISPATCH_RPATH -Wl,-rpath,$LIBDISPATCH_DIR/lib32,--enable-new-dtags"
-    LDFLAGS="$LDFLAGS $LIBDISPATCH_RPATH"
-  fi
-  if test "x$isdarwin" = "xyes"; then
-    LIBDISPATCH_RPATH="-Wl,-rpath,$LIBDISPATCH_DIR/lib"
-    LDFLAGS="$LDFLAGS $LIBDISPATCH_RPATH"
-  fi
-fi
-
-# FreeBSD requires -lBlocksRuntime for -ldispatch
-if test "x$isdarwin" != "xyes"; then
-  ORIGLDFLAGS=$LDFLAGS
-  LDFLAGS="$LDFLAGS -lBlocksRuntime"
-fi
-
-AC_CHECK_LIB([dispatch], [dispatch_once], [
-  AC_CHECK_HEADERS([dispatch/dispatch.h], [DISPATCH_LIB=-ldispatch])], [
-    AC_CHECK_LIB([c], [dispatch_once], [
-      AC_CHECK_HEADERS([dispatch/dispatch.h], [])], [
-        echo "Required library libdispatch not installed" >&2
-        exit 1
-      ])
-    AC_SUBST(DISPATCH_LIB)
-  ])
+CPPFLAGS="$CPPFLAGS -I$(cd "$srcdir" && pwd)/ld64/src/3rd/dispatch_serial"
+DISPATCH_LIB=""
 AC_SUBST(DISPATCH_LIB)
-
-if test "x$isdarwin" != "xyes"; then
-  LDFLAGS=$ORIGLDFLAGS
-fi
 
 ### Check for libfts (musl) ###
 

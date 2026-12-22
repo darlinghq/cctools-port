@@ -22,6 +22,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/ld/parsers)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/ld/passes)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/mach_o)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd)
+# serial replacement for libdispatch, ahead of any system copy
+include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/3rd/dispatch_serial)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd/BlocksRuntime)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/abstraction)
