@@ -8283,13 +8283,14 @@ void OutputFile::ChainedFixupBinds::ensureTarget(const ld::Atom* atom, bool auth
 	_bindsTargets.push_back({atom, addend});
 	if ( authPtr )  {
 		// arm64e auth-pointer binds have no bit for addend, so any addend means wide import table
-		if ( addend > 0xFFFFFFFF )
+		// dyld_chained_import_addend holds a signed 32-bit addend
+		if ( (int64_t)addend != (int32_t)addend )
 			_hasHugeAddends = true;
-		else if ( addend != 0 )
+		else
 			_hasLargeAddends = true;
 	}
 	else {
-		if ( addend > 0xFFFFFFFF )
+		if ( (int64_t)addend != (int32_t)addend )
 			_hasHugeAddends = true;
 		else if ( addend > 255 )
 			_hasLargeAddends = true;
