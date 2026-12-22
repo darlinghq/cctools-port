@@ -2744,7 +2744,8 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 static bool chainedFixupAddendFitsInline(uint64_t accumulator, uint16_t chainedPointerFormat) {
 	switch (chainedPointerFormat) {
 		case DYLD_CHAINED_PTR_ARM64E:
-			return (accumulator <= 0x80000);
+			// 19-bit field that dyld sign-extends
+			return ((int64_t)accumulator >= -0x40000) && ((int64_t)accumulator < 0x40000);
 		case DYLD_CHAINED_PTR_64:
 			return (accumulator <= 255);
 		case DYLD_CHAINED_PTR_32:
@@ -7215,7 +7216,7 @@ void OutputFile::ChainedFixupBinds::ensureTarget(const ld::Atom* atom, uint64_t 
 		++index;
 	}
 	_bindsTargets.push_back({atom, addend});
-	if ( addend > 0xFFFFFFFF )
+	if ( (int64_t)addend != (int32_t)addend )	// DYLD_CHAINED_IMPORT_ADDEND is signed
 		_hasHugeAddends = true;
 	else
 		_hasLargeAddends = true;		// any addend kept in the import table needs a format with an addend field
