@@ -6345,7 +6345,7 @@ void Options::reconfigureDefaults()
 		fUseObjCRelativeMethodLists = false;
 	}
 
-	if ( fAdHocSignForceOn ) {
+	if ( fAdHocSignForceOn && (fOutputKind != Options::kObjectFile) ) { // -r output has no signature
 		fAdHocSign = true;
 	}
 	else if ( fAdHocSignForceOff ) {
