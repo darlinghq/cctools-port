@@ -5352,12 +5352,12 @@ void Options::reconfigureDefaults()
 		fConstSelectorRefs = fUseDataConstSegment;
 	}
 	else {
-		// by default only dylib built for 2022 shared cache have const selectors
-		fConstSelectorRefs = fUseDataConstSegment && fSharedRegionEligible && platforms().minOS(ld::version2022Fall);
+		// Darling: off unless asked for, as in ld64-512.4
+		fConstSelectorRefs = false;
 	}
 
-	// by default only dylib built for 2023(e) have const class refs
-	fConstClassRefs = fUseDataConstSegment && platforms().minOS(ld::supportsConstClassRefs);
+	// Darling: off, as in ld64-512.4 (upstream: 2023 platforms and later)
+	fConstClassRefs = false;
 
 	if ( fUseDataConstSegment ) {
 		addSectionRename("__DATA", "__got",				"__DATA_CONST", "__got");
