@@ -5719,6 +5719,7 @@ void Options::reconfigureDefaults()
 		// has precendence.
 		fMakeChainedFixups = false;
 	}
+#if 0 // Darling: off unless asked for, as in ld64-512.4, until turned on by its own change
 	// <rdar://problem/49851380> adopt chained fixups for all architectures
 	// <rdar://problem/85572905> (Backdeploy chained fixups to 13.4)
 	else if ( platforms().minOS(ld::supportsChainedFixups) ) {
@@ -5822,6 +5823,7 @@ void Options::reconfigureDefaults()
 				break;
 		}
 	}
+#endif
 
 	if ( fMakeRebaseSection ) {
 		if ( (fOutputKind != kPreload) || ((fArchitecture != CPU_TYPE_ARM) && (fArchitecture != CPU_TYPE_RISCV32)) )
@@ -5837,8 +5839,10 @@ void Options::reconfigureDefaults()
 	}
 
 	// <rdar://problem/54324757> Mark all 2020 binaries are no longer using lazy bind
+#if 0 // Darling: i386 slices target 11.0 and keep lazy binding, as in ld64-512.4
 	if ( (fArchitecture == CPU_TYPE_I386) && !targetIOSSimulator() && platforms().minOS(ld::version2020Fall) )
 		fNoLazyBinding = true;
+#endif
 
 	// <rdar://problem/56786313> Also mark all simulator support binaries as no lazy bind
 	if ( fSimulatorSupportDylib )
@@ -6337,7 +6341,8 @@ void Options::reconfigureDefaults()
 		fUseObjCRelativeMethodLists = false;
 	}
 	else {
-		fUseObjCRelativeMethodLists = platforms().minOS(ld::version2020Fall);
+		// Darling: off unless asked for, as in ld64-512.4
+		fUseObjCRelativeMethodLists = false;
 	}
 
 	if ( fAdHocSignForceOn ) {
@@ -6346,6 +6351,7 @@ void Options::reconfigureDefaults()
 	else if ( fAdHocSignForceOff ) {
 		fAdHocSign = false;
 	}
+#if 0 // Darling: off unless asked for, as in ld64-512.4
 	else {
 		// <rdar://problem/51911409> ad-hoc sign all userland arm64 macOS binaries
 		// <rdar://problem/66740790> ad-hoc sign all userland arm64 simulator binaries
@@ -6356,6 +6362,7 @@ void Options::reconfigureDefaults()
 				fAdHocSign = true;
 		}
 	}
+#endif
 
 	// Turn on options related to reproducible builds.
 	if ( fReproducible ) {
