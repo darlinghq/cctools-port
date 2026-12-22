@@ -2,7 +2,8 @@
 """Regression test: a chained bind keeps its addend at the limits of the inline and import table fields.
 
 The inline addend of a plain bind is 19 bits signed for DYLD_CHAINED_PTR_ARM64E and 8 bits unsigned for
-DYLD_CHAINED_PTR_64. Anything else goes in the import table.
+DYLD_CHAINED_PTR_64. Anything else goes in the import table, whose addend is 32 bits signed
+(DYLD_CHAINED_IMPORT_ADDEND) or 64 bits (DYLD_CHAINED_IMPORT_ADDEND64).
 
 Usage: LD64=/path/to/ld python3 -I run.py [clang]
 Host only: needs a clang with the Apple Darwin targets; no SDK, no guest. Without LD64 it prints SKIP and exits 0.
@@ -21,6 +22,11 @@ ARCHS = {"arm64e": (1, -0x40000, 0x3FFFF), "arm64": (2, 0, 255), "x86_64": (2, 0
 GROUPS = {
     "boundaries": [0, 16, 255, 256, 0x3FFFF, 0x40000, 0x50000, 0x7FFFF, 0x80000, 0x80001,
                    -8, -0x40000, -0x40001],
+    "int32-limits": [0x7FFFFFFF, -0x80000000],
+    "above-int32": [0x80000000],
+    "uint32-max": [0xFFFFFFFF],
+    "below-int32": [-0x80000001],
+    "above-uint32": [0x100000000],
 }
 
 
@@ -119,8 +125,13 @@ def check(ld64, clang, arch, group, addends, tmp):
             want[name] = (addend, 0) if low <= addend <= high else (0, addend)
     assemble(clang, arch, text, j("t.o"))
     link(ld64, arch, j("t.dylib"), [j("t.o"), j("libstub.dylib")])
-    _fmt, got = decode(j("t.dylib"), pointer_format)
+    fmt, got = decode(j("t.dylib"), pointer_format)
+    imported = [table for _inline, table in want.values()]
+    want_fmt = 3 if any(not -0x80000000 <= a <= 0x7FFFFFFF for a in imported) else 2 if any(imported) else 1
     bad = 0
+    if fmt != want_fmt:
+        bad += 1
+        print("  %s %s: imports_format %d, expected %d" % (arch, group, fmt, want_fmt))
     for name in sorted(want):
         if got.get(name) != want[name]:
             bad += 1

@@ -7216,7 +7216,7 @@ void OutputFile::ChainedFixupBinds::ensureTarget(const ld::Atom* atom, uint64_t 
 		++index;
 	}
 	_bindsTargets.push_back({atom, addend});
-	if ( addend > 0xFFFFFFFF )
+	if ( (int64_t)addend != (int32_t)addend )	// DYLD_CHAINED_IMPORT_ADDEND is signed
 		_hasHugeAddends = true;
 	else
 		_hasLargeAddends = true;		// any addend kept in the import table needs a format with an addend field
