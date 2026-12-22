@@ -1648,12 +1648,10 @@ void InputFiles::dylibs(ld::Internal& state)
 			grandfather = true;
 		}
 
-#ifndef DARLING
-		// We need to ignore this check since Darling will create a shared
-		// library stub (firstpass) before creating the actual shared library.
-		if ( !grandfather )
+		// Darling links a firstpass of each library with no dependencies, so only
+		// executables must link libSystem, as in ld64-512.4
+		if ( !grandfather && (_options.outputKind() == Options::kDynamicExecutable) )
 			throw "dynamic executables or dylibs must link with libSystem.dylib";
-#endif // DARLING
 	}
 }
 
