@@ -62,6 +62,8 @@ add_library(stuff OBJECT
 	../libstuff/get_toc_byte_sex.c
 	../libstuff/args.c
 	../libstuff/write64.c
+	../libstuff/diagnostics.c
+	../libstuff/align.c
 )
 
 set(lipo_sources
