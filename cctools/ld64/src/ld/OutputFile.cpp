@@ -756,8 +756,8 @@ void OutputFile::rangeCheckPPCBranch14(int64_t displacement, ld::Internal& state
 				displacement, atom->name(), atom->finalAddress(), referenceTargetAtomName(state, fixup),
 				addressOf(state, fixup, &target));
 	}
-#endif // SUPPORT_ARCH_ppc
 }
+#endif // SUPPORT_ARCH_ppc
 
 void OutputFile::rangeCheckARM64Branch26(int64_t displacement, ld::Internal& state, const ld::Atom* atom, const ld::Fixup* fixup)
 {
