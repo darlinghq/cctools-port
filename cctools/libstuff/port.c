@@ -5,38 +5,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <sys/param.h>
-
-#ifndef DISABLE_CLANG_AS
-char *find_clang()
-{
-    char *p, *path = getenv("PATH");
-    char clang[MAXPATHLEN];
-    struct stat st;
-
-    if (!path)
-        return NULL;
-
-    path = strdup(path);
-
-    if (!path)
-        return NULL;
-
-    p = strtok(path, ":");
-
-    while (p != NULL)
-    {
-        snprintf(clang, sizeof(clang), "%s/clang", p);
-
-        if (stat(clang, &st) == 0 && access(clang, F_OK|X_OK) == 0)
-            return strdup(clang);
-
-        p = strtok(NULL, ":");
-    }
-
-    free(path);
-    return NULL;
-}
-#endif /* ! DISABLE_CLANG_AS */
+#include <mach-o/dyld.h>
 
 #ifndef HAVE_UTIMENS
 /*
@@ -492,3 +461,40 @@ void *reallocf(void *ptr, size_t size)
 #endif /* !HAVE_REALLOCF */
 
 #endif /* !__APPLE__ */
+
+char *find_executable(const char *name)
+{
+    char *p;
+    char path[8192];
+    char epath[MAXPATHLEN];
+    char cctools_path[MAXPATHLEN];
+    const char *env_path = getenv("PATH");
+    struct stat st;
+
+    if (!env_path)
+        return NULL;
+
+    unsigned int bufsize = MAXPATHLEN;
+
+    if (_NSGetExecutablePath(cctools_path, &bufsize) == -1)
+        cctools_path[0] = '\0';
+
+    if ((p = strrchr(cctools_path, '/')))
+        *p = '\0';
+
+    snprintf(path, sizeof(path), "%s:%s", cctools_path, env_path);
+
+    p = strtok(path, ":");
+
+    while (p != NULL)
+    {
+        snprintf(epath, sizeof(epath), "%s/%s", p, name);
+
+        if (stat(epath, &st) == 0 && access(epath, F_OK|X_OK) == 0)
+            return strdup(epath);
+
+        p = strtok(NULL, ":");
+    }
+
+    return NULL;
+}

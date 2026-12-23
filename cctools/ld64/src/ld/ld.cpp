@@ -23,6 +23,7 @@
  */
  
 // start temp HACK for cross builds
+#include "Containers.h"
 //extern "C" double log2 ( double ); // ld64-port: commented
 //#define __MATH__
 // end temp HACK for cross builds
@@ -47,6 +48,7 @@
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <AvailabilityMacros.h>
+#include <os/lock_private.h>
 
 #include <iostream>
 #include <string>
@@ -82,9 +84,11 @@
 #include "passes/thread_starts.h"
 #include "passes/branch_shim.h"
 #include "passes/objc.h"
+#include "passes/objc_constants.h"
 #include "passes/dylibs.h"
 #include "passes/bitcode_bundle.h"
 #include "passes/code_dedup.h"
+#include "passes/objc_stubs.h"
 
 #include "parsers/archive_file.h"
 #include "parsers/macho_relocatable_file.h"
@@ -120,12 +124,12 @@ public:
 	void									setSectionSizesAndAlignments();
 	void									sortSections();
 	void									markAtomsOrdered() { _atomsOrderedInSections = true; }
-	bool									hasReferenceToWeakExternal(const ld::Atom& atom);
 
 	virtual									~InternalState() {}
 private:
-	bool									inMoveRWChain(const ld::Atom& atom, const char* filePath, const char*& dstSeg, bool& wildCardMatch);
+	bool									inMoveRWChain(const ld::Atom& atom, const char* filePath, bool followedBackBranch, const char*& dstSeg, bool& wildCardMatch);
 	bool									inMoveROChain(const ld::Atom& atom, const char* filePath, const char*& dstSeg, bool& wildCardMatch);
+	bool									inMoveAuthChain(const ld::Atom& atom, bool followedBackBranch, const char*& dstSeg);
 
 	class FinalSection : public ld::Internal::FinalSection 
 	{
@@ -186,8 +190,8 @@ std::vector<const char*> InternalState::FinalSection::_s_segmentsSeen;
 
 size_t InternalState::SectionHash::operator()(const ld::Section* sect) const
 {
-	size_t hash = 0;	
-	ld::CStringHash temp;
+	size_t hash = 0;
+	ld::container_details::CStringHash temp;
 	hash += temp.operator()(sect->segmentName());
 	hash += temp.operator()(sect->sectionName());
 	return hash;
@@ -204,8 +208,8 @@ InternalState::FinalSection::FinalSection(const ld::Section& sect, uint32_t sect
 	  _segmentOrder(segmentOrder(sect, opts)),
 	  _sectionOrder(sectionOrder(sect, sectionsSeen, opts))
 {
-	//fprintf(stderr, "FinalSection(%16s, %16s) _segmentOrder=%3d, _sectionOrder=0x%08X\n",
-	//		this->segmentName(), this->sectionName(), _segmentOrder, _sectionOrder);
+	//fprintf(stderr, "FinalSection(%16s, %16s) _segmentOrder=%3d, type=%d, _sectionOrder=0x%08X\n",
+	//		this->segmentName(), this->sectionName(), this->type(), _segmentOrder, _sectionOrder);
 }
 
 const ld::Section& InternalState::FinalSection::outputSection(const ld::Section& sect, bool mergeZeroFill)
@@ -320,10 +324,14 @@ uint32_t InternalState::FinalSection::segmentOrder(const ld::Section& sect, cons
 		if ( strcmp(sect.segmentName(), "__TEXT_EXEC") == 0 )
 			return 2;
 		if ( strcmp(sect.segmentName(), "__DATA_CONST") == 0 )
-			return ((options.outputKind() == Options::kKextBundle) || armCloseStubs) ? 5 : 3;
+			return ((options.outputKind() == Options::kKextBundle) ? 8 : (armCloseStubs ? 5 : 3));
+		if ( strcmp(sect.segmentName(), "__AUTH_CONST") == 0 )
+			return (options.outputKind() == Options::kKextBundle) ? 6 : 4;
+		if ( strcmp(sect.segmentName(), "__AUTH") == 0 )
+			return (options.outputKind() == Options::kKextBundle) ? 7 : 6;
 		// in -r mode, want __DATA  last so zerofill sections are at end
 		if ( strcmp(sect.segmentName(), "__DATA") == 0 )
-			return (options.outputKind() == Options::kObjectFile) ? 7 : 4;
+			return armCloseStubs ? 4 : ((options.outputKind() == Options::kObjectFile) ? 8 : 7);
 		if ( strcmp(sect.segmentName(), "__OBJC") == 0 ) 
 			return 5;
 		if ( strcmp(sect.segmentName(), "__IMPORT") == 0 )
@@ -344,10 +352,12 @@ uint32_t InternalState::FinalSection::sectionOrder(const ld::Section& sect, uint
 		return 0;
 	if ( sect.type() == ld::Section::typeMachHeader )
 		return 1;
+	if ( sect.type() == ld::Section::typeLastContentSection )
+		return INT_MAX - 1;
 	if ( sect.type() == ld::Section::typeLastSection )
 		return INT_MAX;
 	const std::vector<const char*>* sectionList = options.sectionOrder(sect.segmentName());
-	if ( ((options.outputKind() == Options::kPreload) || (options.outputKind() == Options::kDyld)) && (sectionList != NULL) ) {
+	if ( ((options.outputKind() == Options::kPreload) || (options.platforms().contains(ld::Platform::freestanding)) || (options.platforms().contains(ld::Platform::sepOS)) || (options.outputKind() == Options::kDyld) || options.isKernel()) && (sectionList != NULL) ) {
 		uint32_t count = 10;
 		for (std::vector<const char*>::const_iterator it=sectionList->begin(); it != sectionList->end(); ++it, ++count) {
 			if ( strcmp(*it, sect.sectionName()) == 0 ) 
@@ -366,31 +376,38 @@ uint32_t InternalState::FinalSection::sectionOrder(const ld::Section& sect, uint
 				return 12;
 			case ld::Section::typeStubHelper:
 				return 13;
+			case ld::Section::typeStubObjC:
+				if ( options.sharedRegionEligible() )
+					return INT_MAX;
+				else
+					return 14;
 			case ld::Section::typeInitOffsets:
-				return 14;
+				return 15;
 			case ld::Section::typeThreadStarts:
-				return INT_MAX-8;
+				return INT_MAX-9;
 			case ld::Section::typeLSDA:
-				return INT_MAX-7;
+				return INT_MAX-8;
 			case ld::Section::typeUnwindInfo:
-				return INT_MAX-6;
+				return INT_MAX-7;
 			case ld::Section::typeCFI:
-				return INT_MAX-5;
+				return INT_MAX-6;
 			case ld::Section::typeStubClose:
-				return INT_MAX - 3;
+				return INT_MAX - 4;
 			case ld::Section::typeNonStdCString:
 				if ( (strcmp(sect.sectionName(), "__oslogstring") == 0) && options.makeEncryptable() )
-					return INT_MAX-4;
+					return INT_MAX-5;
 				if ( options.sharedRegionEligible() ) {
 					if ( (strcmp(sect.sectionName(), "__objc_classname") == 0) )
-						return INT_MAX - 2;
+						return INT_MAX - 3;
 					if ( (strcmp(sect.sectionName(), "__objc_methname") == 0) )
-						return INT_MAX - 1;
+						return INT_MAX - 2;
 					if ( (strcmp(sect.sectionName(), "__objc_methtype") == 0) )
-						return INT_MAX;
+						return INT_MAX - 1;
 				}
 				return sectionsSeen+20;
 			default:
+				if ( (strcmp(sect.sectionName(), "__objc_methlist") == 0) )
+					return 16;
 				return sectionsSeen+20;
 		}
 	}
@@ -458,6 +475,13 @@ uint32_t InternalState::FinalSection::sectionOrder(const ld::Section& sect, uint
 					return 33;
 				else if ( strcmp(sect.sectionName(), "__objc_const_ax") == 0 )
 					return 34;
+				// Sort __llvm_prf_cnts before __llvm_prf_data: the profiling runtime relies on this order
+				// (as well as on both sections being page-aligned) for its continuous counter sync feature
+				// (see rdar://83066065).
+				else if ( strcmp(sect.sectionName(), "__llvm_prf_cnts") == 0 )
+					return 35;
+				else if ( strcmp(sect.sectionName(), "__llvm_prf_data") == 0 )
+					return 36;
 				else
 					return sectionsSeen+40;
 		}
@@ -555,35 +579,14 @@ static void validateFixups(const ld::Atom& atom)
 }
 #endif
 
-bool InternalState::hasReferenceToWeakExternal(const ld::Atom& atom)
-{
-	// if __DATA,__const atom has pointer to weak external symbol, don't move to __DATA_CONST
-	const ld::Atom* target = NULL;
-	for (ld::Fixup::iterator fit=atom.fixupsBegin(); fit != atom.fixupsEnd(); ++fit) {
-		if ( fit->firstInCluster() ) {
-			target = NULL;
-		}
-		switch ( fit->binding ) {
-			case ld::Fixup::bindingNone:
-			case ld::Fixup::bindingByNameUnbound:
-				break;
-			case ld::Fixup::bindingByContentBound:
-			case ld::Fixup::bindingDirectlyBound:
-				target = fit->u.target;
-				break;
-			case ld::Fixup::bindingsIndirectlyBound:
-				target = indirectBindingTable[fit->u.bindingIndex];
-				break;
-		}
-		if ( (target != NULL) && (target->definition() == ld::Atom::definitionRegular)
-			&& (target->combine() == ld::Atom::combineByName) && (target->scope() == ld::Atom::scopeGlobal) ) {
-			return true;
-		}
-	}
-	return false;
-}
 
-bool InternalState::inMoveRWChain(const ld::Atom& atom, const char* filePath, const char*& dstSeg, bool& wildCardMatch)
+// .o files without .subsections_via_symbols have all atoms in a section chained together with kindNoneFollowOn
+// If any symbol in section is moved to another segment/section, all the atoms in that section need to be moved too.
+// But we don't have a good way to find the start atom, so we just move all atoms started with the choosen one.
+//
+// For Swift classes, there are two alt_entry symbols in the class structure. If the main symbol or either alt_entry
+// is moved, then all the atoms in that chain need to move. We find the start atom via the kindNoneGroupSubordinate.
+bool InternalState::inMoveRWChain(const ld::Atom& atom, const char* filePath, bool followedBackBranch, const char*& dstSeg, bool& wildCardMatch)
 {
 	if ( !_options.hasDataSymbolMoves() )
 		return false;
@@ -594,16 +597,23 @@ bool InternalState::inMoveRWChain(const ld::Atom& atom, const char* filePath, co
 		return true;
 	}
 
+	// rdar://93876735 (if atom is code, then it won't be in a rw chain)
+	if ( atom.section().type() == ld::Section::typeCode )
+		return false;
+
 	bool result = false;
-	if ( _options.moveRwSymbol(atom.name(), filePath, dstSeg, wildCardMatch) )
+	if ( _options.moveRwSymbol(atom.getUserVisibleName(), filePath, dstSeg, wildCardMatch) )
 		result = true;
 
 	for (ld::Fixup::iterator fit=atom.fixupsBegin(); fit != atom.fixupsEnd(); ++fit) {
-		if ( fit->kind == ld::Fixup::kindNoneFollowOn ) {
-			if ( fit->binding == ld::Fixup::bindingDirectlyBound ) {
-				if ( inMoveRWChain(*(fit->u.target), filePath, dstSeg, wildCardMatch) )
-					result = true;
-			}
+		if ( (fit->kind == ld::Fixup::kindNoneFollowOn) && (fit->binding == ld::Fixup::bindingDirectlyBound) ) {
+			if ( inMoveRWChain(*(fit->u.target), filePath, followedBackBranch, dstSeg, wildCardMatch) )
+				result = true;
+		}
+		else if ( !followedBackBranch && (fit->kind == ld::Fixup::kindNoneGroupSubordinate) && (fit->binding == ld::Fixup::bindingDirectlyBound) ) {
+			// don't recurse forever.  Only recurse if we have not already followed a backbranch (kindNoneGroupSubordinate)
+			if ( inMoveRWChain(*(fit->u.target), filePath, true, dstSeg, wildCardMatch) )
+				result = true;
 		}
 	}
 
@@ -633,7 +643,7 @@ bool InternalState::inMoveROChain(const ld::Atom& atom, const char* filePath, co
 	}
 
 	bool result = false;
-	if ( _options.moveRoSymbol(atom.name(), filePath, dstSeg, wildCardMatch) )
+	if ( _options.moveRoSymbol(atom.getUserVisibleName(), filePath, dstSeg, wildCardMatch) )
 		result = true;
 
 	for (ld::Fixup::iterator fit=atom.fixupsBegin(); fit != atom.fixupsEnd(); ++fit) {
@@ -659,6 +669,67 @@ bool InternalState::inMoveROChain(const ld::Atom& atom, const char* filePath, co
 }
 
 
+// .o files without .subsections_via_symbols have all atoms in a section chained together with kindNoneFollowOn
+// If any symbol in section is moved to another segment/section, all the atoms in that section need to be moved too.
+// But we don't have a good way to find the start atom, so we just move all atoms started with the choosen one.
+//
+// For Swift classes, there are two alt_entry symbols in the class structure. If the main symbol or either alt_entry
+// is moved, then all the atoms in that chain need to move. We find the start atom via the kindNoneGroupSubordinate.
+#if SUPPORT_ARCH_arm64e
+bool InternalState::inMoveAuthChain(const ld::Atom& atom, bool followedBackBranch, const char*& dstSeg)
+{
+	if ( !_options.useAuthDataSegment() )
+		return false;
+
+	auto pos = _pendingSegMove.find(&atom);
+	if ( pos != _pendingSegMove.end() ) {
+		dstSeg = pos->second;
+		return true;
+	}
+
+	auto hasAuthenticatedFixups = [](const ld::Atom& atom) -> bool {
+		for (ld::Fixup::iterator fit=atom.fixupsBegin(); fit != atom.fixupsEnd(); ++fit) {
+			switch (fit->kind) {
+				case ld::Fixup::kindStoreLittleEndianAuth64:
+				case ld::Fixup::kindStoreTargetAddressLittleEndianAuth64:
+				case ld::Fixup::kindSetAuthData:
+					return true;
+				default:
+					break;
+			}
+		}
+		return false;
+	};
+
+	bool result = hasAuthenticatedFixups(atom);
+
+	for (ld::Fixup::iterator fit=atom.fixupsBegin(); fit != atom.fixupsEnd(); ++fit) {
+		if ( (fit->kind == ld::Fixup::kindNoneFollowOn) && (fit->binding == ld::Fixup::bindingDirectlyBound) ) {
+			if ( inMoveAuthChain(*(fit->u.target), followedBackBranch, dstSeg) )
+				result = true;
+		}
+		else if ( !followedBackBranch && (fit->kind == ld::Fixup::kindNoneGroupSubordinate) && (fit->binding == ld::Fixup::bindingDirectlyBound) ) {
+			// don't recurse forever.  Only recurse if we have not already followed a backbranch (kindNoneGroupSubordinate)
+			if ( inMoveAuthChain(*(fit->u.target), true, dstSeg) )
+				result = true;
+		}
+	}
+
+	if ( result ) {
+		for (ld::Fixup::iterator fit=atom.fixupsBegin(); fit != atom.fixupsEnd(); ++fit) {
+			if ( fit->kind == ld::Fixup::kindNoneFollowOn ) {
+				if ( fit->binding == ld::Fixup::bindingDirectlyBound ) {
+					_pendingSegMove[fit->u.target] = dstSeg;
+				}
+			}
+		}
+	}
+
+	return result;
+}
+#endif
+
+
 
 
 ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
@@ -668,21 +739,23 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 	const char* curSectName = atom.section().sectionName();
 	const char* curSegName = atom.section().segmentName();
 	ld::Section::Type sectType = atom.section().type();
-	const ld::File* f = atom.file();
+	const ld::File* f = atom.originalFile();
 	const char* path = (f != NULL) ? f->path() : NULL;
 	if ( atom.section().type() == ld::Section::typeTentativeDefs ) {
-		// tentative defintions don't have a real section name yet
+		// tentative definitions don't have a real section name yet
 		sectType = ld::Section::typeZeroFill;
 		if ( _options.mergeZeroFill() )
 			curSectName = FinalSection::_s_DATA_zerofill.sectionName();
 		else
 			curSectName = FinalSection::_s_DATA_common.sectionName();
 	}
+
 	// Support for -move_to_r._segment
-	if ( atom.symbolTableInclusion() == ld::Atom::symbolTableIn ) {
+	// rdar://87716075 normally only visibile symbols can be moved, but some firmware projects want to move temp symbols
+	if ( (atom.symbolTableInclusion() == ld::Atom::symbolTableIn) || ((atom.symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages) && (_options.outputKind() == Options::kPreload)) ) {
 		const char* dstSeg;
 		bool wildCardMatch;
-		if ( inMoveRWChain(atom, path, dstSeg, wildCardMatch) ) {
+		if ( inMoveRWChain(atom, path, false, dstSeg, wildCardMatch) ) {
 			if ( (sectType != ld::Section::typeZeroFill) 
 			  && (sectType != ld::Section::typeUnclassified) 
 			  && (sectType != ld::Section::typeTentativeDefs)
@@ -696,6 +769,25 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 				if ( _options.traceSymbolLayout() )
 					printf("symbol '%s', -move_to_rw_segment mapped it to %s/%s\n", atom.name(), curSegName, curSectName);
 				fs = this->getFinalSection(curSegName, curSectName, sectType);
+			}
+		}
+		else {
+			const char* symName = atom.name();
+			if ( strncmp(symName, "__OBJC_$_INSTANCE_METHODS_", 26) == 0 ) {
+				if ( _options.moveAXMethodList(&symName[26]) ) {
+					curSectName  = "__objc_const_ax";
+					fs = this->getFinalSection(curSegName, curSectName, sectType);
+					if ( _options.traceSymbolLayout() )
+						printf("symbol '%s', .axsymbol mapped it to %s/%s\n", atom.name(), curSegName, curSectName);
+				}
+			}
+			else if ( strncmp(symName, "__OBJC_$_CLASS_METHODS_", 23) == 0 ) {
+				if ( _options.moveAXMethodList(&symName[23]) ) {
+					curSectName  = "__objc_const_ax";
+					fs = this->getFinalSection(curSegName, curSectName, sectType);
+					if ( _options.traceSymbolLayout() )
+						printf("symbol '%s', .axsymbol mapped it to %s/%s\n", atom.name(), curSegName, curSectName);
+				}
 			}
 		}
 		if ( (fs == NULL) && inMoveROChain(atom, path, dstSeg, wildCardMatch) ) {
@@ -735,27 +827,23 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 	// support for -rename_section and -rename_segment
 	for (const Options::SectionRename& rename : _options.sectionRenames()) {
 		if ( (strcmp(curSectName, rename.fromSection) == 0) && (strcmp(curSegName, rename.fromSegment) == 0) ) {
-			if ( _options.useDataConstSegment() && _options.sharedRegionEligible() && (strcmp(curSectName, "__const") == 0) && (strcmp(curSegName, "__DATA") == 0) && hasReferenceToWeakExternal(atom) ) {
-				// if __DATA,__const atom has pointer to weak external symbol, don't move to __DATA_CONST
-				curSectName = "__const_weak";
-				fs = this->getFinalSection(curSegName, curSectName, sectType);
-				if ( _options.traceSymbolLayout() )
-					printf("symbol '%s', contains pointers to weak symbols, so mapped it to __DATA/__const_weak\n", atom.name());
+			curSegName = rename.toSegment;
+			curSectName = rename.toSection;
+
+#if SUPPORT_ARCH_arm64e
+			// Actually move to __AUTH_CONST if we are const and authenticated
+			if ( !strcmp(curSegName, "__DATA_CONST") ) {
+				// We may want __AUTH_CONST, but double check there isn't a chain already
+				// for this atom which will force it in a different segment
+				curSegName = "__AUTH_CONST";
+				if ( !inMoveAuthChain(atom, false, curSegName) )
+					curSegName = "__DATA_CONST";
 			}
-			else if ( _options.useDataConstSegment() && _options.sharedRegionEligible() && (sectType == ld::Section::typeNonLazyPointer) && hasReferenceToWeakExternal(atom) ) {
-				// if __DATA,__nl_symbol_ptr atom has pointer to weak external symbol, don't move to __DATA_CONST
-				curSectName = "__got_weak";
-				fs = this->getFinalSection("__DATA", curSectName, sectType);
-				if ( _options.traceSymbolLayout() )
-					printf("symbol '%s', contains pointers to weak symbols, so mapped it to __DATA/__got_weak\n", atom.name());
-			}
-			else {
-				curSegName = rename.toSegment;
-				curSectName = rename.toSection;
-				fs = this->getFinalSection(rename.toSegment, rename.toSection, sectType);
-				if ( _options.traceSymbolLayout() )
-					printf("symbol '%s', -rename_section mapped it to %s/%s\n", atom.name(), fs->segmentName(), fs->sectionName());
-			}
+#endif
+
+			fs = this->getFinalSection(curSegName, rename.toSection, sectType);
+			if ( _options.traceSymbolLayout() )
+				printf("symbol '%s', -rename_section mapped it to %s/%s\n", atom.name(), fs->segmentName(), fs->sectionName());
 		}
 	}
 	for (const Options::SegmentRename& rename : _options.segmentRenames()) {
@@ -765,6 +853,22 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 			fs = this->getFinalSection(rename.toSegment, curSectName, sectType);
 		}
 	}
+
+#if SUPPORT_ARCH_arm64e
+	if ( fs == NULL ) {
+		// Actually move to __AUTH if we are authenticated
+		if ( !strcmp(curSegName, "__DATA") ) {
+			// We may want __AUTH, but double check there isn't a chain already
+			// for this atom which will force it in a different segment
+			curSegName = "__AUTH";
+			if ( inMoveAuthChain(atom, false, curSegName) ) {
+				fs = this->getFinalSection(curSegName, curSectName, sectType);
+				if ( _options.traceSymbolLayout() && (atom.symbolTableInclusion() == ld::Atom::symbolTableIn) )
+					printf("symbol '%s', contains authenticated pointers, so mapped it to __AUTH/%s\n", atom.name(), fs->sectionName());
+			}
+		}
+	}
+#endif
 
 	// if no override, use default location
 	if ( fs == NULL ) {
@@ -783,7 +887,14 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 			// last atom in section$end$ atom, insert before it
 			const ld::Atom* endAtom = fs->atoms.back();
 			fs->atoms.pop_back();
+
+			// there can be two sectionEnd atoms one for the content and one for page aligned segment end
+			const ld::Atom* contentEndAtom = (fs->atoms.size() >= 1 && fs->atoms.back()->contentType() == ld::Atom::typeSectionEnd) ? fs->atoms.back() : nullptr;
+			if ( contentEndAtom )
+				fs->atoms.pop_back();
 			fs->atoms.push_back(&atom);
+			if ( contentEndAtom )
+				fs->atoms.push_back(contentEndAtom);
 			fs->atoms.push_back(endAtom);
 		}
 		else {
@@ -795,7 +906,6 @@ ld::Internal::FinalSection* InternalState::addAtom(const ld::Atom& atom)
 		// normal case
 		fs->atoms.push_back(&atom);
 	}
-	this->atomToSection[&atom] = fs;
 	return fs;
 }
 
@@ -832,6 +942,17 @@ ld::Internal::FinalSection* InternalState::getFinalSection(const ld::Section& in
 			{
 				// coalesce some sections
 				const ld::Section& outSect = FinalSection::outputSection(inputSection, _options.mergeZeroFill());
+				if ( _options.mergeZeroFill() && (inputSection.type() == ld::Section::typeZeroFill) && (strcmp(inputSection.segmentName(), "__DATA") != 0) ) {
+					// have custom segment with zero-fill, so need custom section, see if we already have one
+					for (const auto& entry : _sectionInToFinalMap) {
+						ld::Internal::FinalSection* anOut = entry.second;
+						if ( (strcmp(anOut->segmentName(), inputSection.segmentName()) == 0) && (strcmp(anOut->sectionName(), "__zerofill") == 0) )
+							return anOut;
+					}
+					// need to create custom section
+					baseForFinalSection = new ld::Section(inputSection.segmentName(), "__zerofill", ld::Section::typeZeroFill);
+					break;
+				}
 				pos = _sectionInToFinalMap.find(&outSect);
 				if ( pos != _sectionInToFinalMap.end() ) {
 					_sectionInToFinalMap[&inputSection] = pos->second;
@@ -898,6 +1019,8 @@ bool InternalState::hasZeroForFileOffset(const ld::Section* sect)
 		case ld::Section::typePageZero:
 		case ld::Section::typeStack:
 		case ld::Section::typeTentativeDefs:
+		case ld::Section::typeLastSection:
+		case ld::Section::typeLastContentSection:
 			return true;
 		default:
 			break;
@@ -978,10 +1101,20 @@ void InternalState::setSectionSizesAndAlignments()
 						offset = (offset + 4095) & (-4096); // round up to end of page
 					}
 				}
-				if ( (atom->scope() == ld::Atom::scopeGlobal) 
+				auto isHiddenAutoHide = [&]() {
+					// <rdar://problem/6783167> support auto hidden weak symbols: .weak_def_can_be_hidden
+					if ( atom->autoHide() && (_options.outputKind() != Options::kObjectFile) ) {
+						// adding auto-hide symbol to .exp file should keep it global
+						if ( !_options.hasExportMaskList() || !_options.shouldExport(atom->name()) )
+							return true;
+					}
+					return false;
+				};
+				if ( (atom->scope() == ld::Atom::scopeGlobal)
 					&& (atom->definition() == ld::Atom::definitionRegular) 
-					&& (atom->combine() == ld::Atom::combineByName) 
-					&& ((atom->symbolTableInclusion() == ld::Atom::symbolTableIn) 
+					&& (atom->combine() == ld::Atom::combineByName)
+					&& !isHiddenAutoHide()
+					&& ((atom->symbolTableInclusion() == ld::Atom::symbolTableIn)
 					 || (atom->symbolTableInclusion() == ld::Atom::symbolTableInAndNeverStrip)) ) {
 						this->hasWeakExternalSymbols = true;
 						if ( _options.warnWeakExports()	) 
@@ -994,8 +1127,13 @@ void InternalState::setSectionSizesAndAlignments()
 			// section alignment is that of a contained atom with the greatest alignment
 			sect->alignment = maxAlignment;
 			// unless -sectalign command line option overrides
-			if  ( _options.hasCustomSectionAlignment(sect->segmentName(), sect->sectionName()) )
+			if  ( _options.hasCustomSectionAlignment(sect->segmentName(), sect->sectionName()) ) {
 				sect->alignment = _options.customSectionAlignment(sect->segmentName(), sect->sectionName());
+				if ( maxAlignment > sect->alignment ) {
+					warning("-sectalign is reducing the alignment of %s,%s from 2^%u to 2^%u",
+								sect->segmentName(), sect->sectionName(), maxAlignment, sect->alignment);
+				}
+			}
 			// each atom in __eh_frame has zero alignment to assure they pack together,
 			// but compilers usually make the CFIs pointer sized, so we want whole section
 			// to start on pointer sized boundary.
@@ -1214,9 +1352,31 @@ uint64_t InternalState::assignFileOffsets()
 	uint64_t fileOffset = 0;
 	lastSegName = "";
 	if ( log ) fprintf(stderr, "All segments with file offsets:\n");
+
 	for (std::vector<ld::Internal::FinalSection*>::iterator it = sections.begin(); it != sections.end(); ++it) {
 		ld::Internal::FinalSection* sect = *it;
-		if ( hasZeroForFileOffset(sect) ) {
+		bool zeroFileOffset = hasZeroForFileOffset(sect);
+
+		// if this is the segment$start section and the only other sections in this
+		// segment are segment$end and/or real zerofill sections then treat it as zerofill too
+		if ( sect->type() == ld::Section::typeFirstSection ) {
+			bool allOtherSectionsInSegmentAreZero = true;
+			bool hasNonHiddenSection = false;
+
+			for ( auto followSectIt = std::next(it); followSectIt != sections.end(); ++followSectIt ) {
+				ld::Internal::FinalSection* followSect = *followSectIt;
+				if ( strcmp(sect->segmentName(), followSect->segmentName()) != 0 ) {
+					break;
+				}
+
+				allOtherSectionsInSegmentAreZero &= hasZeroForFileOffset(followSect);
+				hasNonHiddenSection |= !followSect->isSectionHidden();
+			}
+
+			zeroFileOffset |= allOtherSectionsInSegmentAreZero && hasNonHiddenSection;
+		}
+
+		if ( zeroFileOffset ) {
 			// fileoff of zerofill sections is moot, but historically it is set to zero
 			sect->fileOffset = 0;
 
@@ -1243,6 +1403,16 @@ uint64_t InternalState::assignFileOffsets()
 		if ( log ) fprintf(stderr, "  fileoffset=0x%08llX, address=0x%08llX, hidden=%d, size=%lld, alignment=%02d, section=%s,%s\n",
 				sect->fileOffset, sect->address, sect->isSectionHidden(), sect->size, sect->alignment, 
 				sect->segmentName(), sect->sectionName());
+	}
+
+	// round up segment$end addresses to the real segment end (page aligned address)
+	for (std::vector<ld::Internal::FinalSection*>::iterator it = sections.begin(); it != sections.end(); ++it) {
+		ld::Internal::FinalSection* sect = *it;
+		if ( sect->type() == ld::Section::typeLastSection ) {
+			uint64_t addr = sect->address;
+			addr = (sect->address + _options.segmentAlignment() - 1) & -((uint64_t)_options.segmentAlignment());
+			sect->address = addr;
+		}
 	}
 
 #if 0
@@ -1314,19 +1484,100 @@ static void getVMInfo(vm_statistics_data_t& info)
 	}
 }
 
+//ld64-port
+#include <sys/wait.h>
 
+/**
+ * Executes the ld64.lld linker with the provided arguments.
+ * This function never returns; it either successfully replaces the current process
+ * with ld64.lld, or it prints an error and exits the program.
+ */
+void execute_ld64_lld(int argc, const char *argv[]) {
+  char *new_argv[argc + 1];
+  new_argv[0] = (char*)"ld64.lld";
+  memcpy(&new_argv[1], argv + 1, (argc - 1) * sizeof(char *));
+  new_argv[argc] = NULL;
+
+  execvp("ld64.lld", new_argv);
+  perror("execvp failed");
+  exit(1);
+}
+
+/**
+ * Determines whether to use the `ld64.lld` linker based on environment variables and arguments.
+ * 
+ * If the environment variables `OSXCROSS_USE_LLD` or `CCTOOLS_PORT_USE_LLD` are set, the function
+ * attempts to use `ld64.lld`. If the environment variables `OSXCROSS_LLD_LD64_FALLBACK` or 
+ * `CCTOOLS_PORT_LLD_LD64_FALLBACK` are also set, the function forks a new process to execute `ld64.lld`. 
+ * If `ld64.lld` fails (exits with a non-zero status), the function prints an error message indicating 
+ * the fallback to `ld64`. If the fallback environment variables are not set, it directly executes `ld64.lld` 
+ * without forking.
+ * 
+ * The check for the `-v` argument ensures that when `-v` is the only argument, the program avoids executing
+ * `ld64.lld` or its fallback. This is important for scenarios such as GCC compilation, where the output
+ * of `-v` might be parsed by the build system.
+ */
+void checkWhetherToUseLLD(int argc, const char *argv[]) {
+  int only_v = (argc == 2 && strcmp(argv[1], "-v") == 0);
+  int use_lld = (getenv("OSXCROSS_USE_LLD") || getenv("CCTOOLS_PORT_USE_LLD")) && !only_v;
+
+  if (use_lld) {
+    int fallback_enabled = getenv("OSXCROSS_LLD_LD64_FALLBACK") || getenv("CCTOOLS_PORT_LLD_LD64_FALLBACK");
+
+    if (!fallback_enabled) {
+      execute_ld64_lld(argc, argv);
+    } else {
+      pid_t pid = fork();
+      if (pid == -1) {
+        perror("fork failed");
+        exit(1);
+      }
+
+      if (pid == 0) {
+        // Child process: Execute ld64.lld
+        execute_ld64_lld(argc, argv);
+      } else {
+        // Parent process
+        int status;
+        if (waitpid(pid, &status, 0) == -1) {
+          perror("waitpid failed");
+          exit(1);
+        }
+
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+          exit(0);
+        } else if (WIFSIGNALED(status)) {
+          exit(1);
+        }
+
+        fprintf(stderr, "ld64.lld exited with status %d. Using ld64 as fallback...\n", WEXITSTATUS(status));
+      }
+    }
+  }
+}
+//ld64-port end
 
 
 int main(int argc, const char* argv[])
 {
+	checkWhetherToUseLLD(argc, argv); // ld64-port
+
 	const char* archName = NULL;
 	bool showArch = false;
 	try {
-		PerformanceStatistics statistics;
+		// All objects here are allocated on the heap and leaked, due to the following:
+		// <rdar://problem/55031993> don't run terminators until all we can guarantee all threads are stopped
+		// <rdar://problem/56200095> don't run C++ destructors of stack objects to gain 5% linking perf win
+
+		PerformanceStatistics& statistics = *(new PerformanceStatistics());
 		statistics.startTool = mach_absolute_time();
 		
 		// create object to track command line arguments
-		Options options(argc, argv);
+		Options& options = *(new Options(argc, argv));
+		InternalState& state = *(new InternalState(options));
+		
+		// allow libLTO to be overridden by command line -lto_library
+		if (const char *dylib = options.overridePathlibLTO())
 		if (options.dumpNormalizedLibArgs()) {
 			for (auto info : options.getInputFiles()) {
 				for (auto arg : info.lib_cli_argument()) {
@@ -1335,7 +1586,6 @@ int main(int argc, const char* argv[])
 			}
 			exit(0);
 		}
-		InternalState state(options);
 
 #ifdef LTO_SUPPORT
 		// allow libLTO to be overridden by command line -lto_library
@@ -1353,11 +1603,11 @@ int main(int argc, const char* argv[])
 		
 		// open and parse input files
 		statistics.startInputFileProcessing = mach_absolute_time();
-		ld::tool::InputFiles inputFiles(options);
+		ld::tool::InputFiles& inputFiles = *(new ld::tool::InputFiles(options));
 		
 		// load and resolve all references
 		statistics.startResolver = mach_absolute_time();
-		ld::tool::Resolver resolver(options, inputFiles, state);
+		ld::tool::Resolver& resolver = *(new ld::tool::Resolver(options, inputFiles, state));
 		resolver.resolve();
         
 		// add dylibs used
@@ -1369,16 +1619,18 @@ int main(int argc, const char* argv[])
 
 		// run passes
 		statistics.startPasses = mach_absolute_time();
+		ld::passes::objc_stubs::doPass(options, state);
 		ld::passes::objc::doPass(options, state);
 		ld::passes::stubs::doPass(options, state);
 		ld::passes::inits::doPass(options, state);
 		ld::passes::huge::doPass(options, state);
 		ld::passes::got::doPass(options, state);
+		//ld::passes::objc_constants::doPass(options, state);
 		ld::passes::tlvp::doPass(options, state);
 		ld::passes::dylibs::doPass(options, state);	// must be after stubs and GOT passes
-		ld::passes::order::doPass(options, state);
-		state.markAtomsOrdered();
 		ld::passes::dedup::doPass(options, state);
+		ld::passes::order::doPass(options, state); // must run after code dedup, so that deduplicated aliases are sorted
+		state.markAtomsOrdered();
 		ld::passes::branch_shim::doPass(options, state);	// must be after stubs
 		ld::passes::branch_island::doPass(options, state);	// must be after stubs and order pass
 		ld::passes::dtrace::doPass(options, state);
@@ -1398,10 +1650,10 @@ int main(int argc, const char* argv[])
 
 		// write output file
 		statistics.startOutput = mach_absolute_time();
-		ld::tool::OutputFile out(options);
+		ld::tool::OutputFile& out = *(new ld::tool::OutputFile(options, state));
 		out.write(state);
 		statistics.startDone = mach_absolute_time();
-		
+
 		// print statistics
 		//mach_o::relocatable::printCounts();
 		if ( options.printStatistics() ) {
@@ -1418,21 +1670,22 @@ int main(int argc, const char* argv[])
 								statistics.vmEnd.pageins-statistics.vmStart.pageins,
 								statistics.vmEnd.pageouts-statistics.vmStart.pageouts, 
 								statistics.vmEnd.faults-statistics.vmStart.faults);
+			fprintf(stderr, "memory active: %lu, wired: %lu\n", statistics.vmEnd.active_count * vm_page_size, statistics.vmEnd.wire_count * vm_page_size);
 			char temp[40];
 			fprintf(stderr, "processed %3u object files,  totaling %15s bytes\n", inputFiles._totalObjectLoaded, commatize(inputFiles._totalObjectSize, temp));
 			fprintf(stderr, "processed %3u archive files, totaling %15s bytes\n", inputFiles._totalArchivesLoaded, commatize(inputFiles._totalArchiveSize, temp));
 			fprintf(stderr, "processed %3u dylib files\n", inputFiles._totalDylibsLoaded);
 			fprintf(stderr, "wrote output file            totaling %15s bytes\n", commatize(out.fileSize(), temp));
 		}
-		if ( getenv("IOS_SIGN_CODE_WHEN_BUILD") || getenv("IOS_FAKE_CODE_SIGN") ) { // ld64-port   (keep IOS_SIGN_CODE_WHEN_BUILD for compatibility with the 'iOS toolchain based on clang for linux' project)
-			std::string ldid = std::string("ldid -S ") + std::string(options.outputFilePath());
-			system(ldid.c_str());
-		}
 		// <rdar://problem/6780050> Would like linker warning to be build error.
 		if ( options.errorBecauseOfWarnings() ) {
 			fprintf(stderr, "ld: fatal warning(s) induced error (-fatal_warnings)\n");
 			return 1;
 		}
+		// <rdar://problem/61228255> need to flush stdout since we skipping some clean up in calling _exit()
+		fflush(stdout);
+
+		exit(0);
 	}
 	catch (const char* msg) {
 		if ( strstr(msg, "malformed") != NULL )
@@ -1441,18 +1694,23 @@ int main(int argc, const char* argv[])
 			fprintf(stderr, "ld: %s for architecture %s\n", msg, archName);
 		else
 			fprintf(stderr, "ld: %s\n", msg);
-		return 1;
+		// <rdar://50510752> exit but don't run termination routines
+		exit(1);
 	}
-
-	return 0;
 }
 
 
 #ifndef NDEBUG
+
+//  now that the linker is multi-threaded, only allow one assert() to be processed 
+static os_lock_unfair_s  sAssertLock = OS_LOCK_UNFAIR_INIT;
+
 // implement assert() function to print out a backtrace before aborting
 void __assert_rtn(const char* func, const char* file, int line, const char* failedexpr)
 {
 #if defined(HAVE_EXECINFO_H) && !defined(__ANDROID__) // ld64-port
+	os_lock_lock(&sAssertLock);
+
     Snapshot *snapshot = Snapshot::globalSnapshot;
     
     snapshot->setSnapshotMode(Snapshot::SNAPSHOT_DEBUG);
@@ -1484,4 +1742,15 @@ void __assert_rtn(const char* func, const char* file, int line, const char* fail
 }
 #endif
 
-
+// Override atexit() so that destructors don't get registered and we can call the
+// regular exit() instead of _exit()
+#ifndef __APPLE__ // ld64-port
+#define CXA_ATEXIT_THROW throw()
+#else
+#define CXA_ATEXIT_THROW throw()
+#endif
+extern "C" int __cxa_atexit(void (*func) (void *), void * arg, void * dso_handle) CXA_ATEXIT_THROW;
+int __cxa_atexit(void (*func) (void *), void * arg, void * dso_handle) CXA_ATEXIT_THROW
+{
+	return 0;
+}

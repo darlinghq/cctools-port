@@ -53,12 +53,14 @@ set(ar_sources
 	../libstuff/port.c
 	../libstuff/fatals.c
 	../libstuff/allocate.c
+	../libstuff/diagnostics.c
 )
 
 add_executable(${APPLE_TARGET_TRIPLET_PRIMARY}-ar ${ar_sources})
 
 set(ranlib_sources
 	../misc/libtool.c
+	../libstuff/depinfo.c
 	$<TARGET_OBJECTS:stuff>
 )
 add_executable(ranlib ${ranlib_sources})

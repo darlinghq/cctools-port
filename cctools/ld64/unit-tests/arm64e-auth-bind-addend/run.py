@@ -138,7 +138,7 @@ class Image:
                 continue
             s = starts + so
             _size, page_size, fmt, seg_off, _mvp, page_count = struct.unpack_from("<IHHQIH", d, s)
-            if fmt != 1:
+            if fmt not in (1, 12):
                 sys.exit("FAIL: pointer format %d, expected DYLD_CHAINED_PTR_ARM64E" % fmt)
             for p in range(page_count):
                 ps = struct.unpack_from("<H", d, s + 22 + 2 * p)[0]
@@ -149,7 +149,7 @@ class Image:
                     v = self.u64(vm)
                     auth, bind, nxt = v >> 63, (v >> 62) & 1, (v >> 51) & 0x7FF
                     if bind and auth:
-                        name, addend = self.imports[v & 0xFFFF]
+                        name, addend = self.imports[v & (0xFFFFFF if fmt == 12 else 0xFFFF)]
                         self.fix[vm] = ("auth", name, addend, (v >> 32) & 0xFFFF, (v >> 48) & 1, (v >> 49) & 3)
                     elif bind:
                         name, addend = self.imports[v & 0xFFFFFF]

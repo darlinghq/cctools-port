@@ -54,9 +54,9 @@ namespace dylib {
 // savings for large dylibs.
 //
 template <typename A>
-class File final : public generic::dylib::File<A>
+class File final : public generic::dylib::File
 {
-	using Base = generic::dylib::File<A>;
+	using Base = generic::dylib::File;
 
 public:
 	static bool								validFile(const uint8_t* fileContent, bool executableOrDylib, bool subTypeMustMatch=false);
@@ -66,9 +66,9 @@ public:
 												 	const ld::VersionSet& platforms, bool allowWeakImports,
 													bool allowSimToMacOSX, bool addVers,  bool buildingForSimulator,
 													bool logAllFiles, const char* installPath,
-													bool indirectDylib, bool usingBitcode, bool internalSDK);
+													bool indirectDylib, bool usingBitcode, bool internalSDK,
+													bool fromSDK, bool platformMismatchesAreWarning);
 	virtual									~File() noexcept {}
-	virtual const ld::VersionSet&			platforms() const { return this->_platforms; }
 
 private:
 	using P = typename A::P;
@@ -104,7 +104,8 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 			  ld::File::Ordinal ord, bool linkingFlatNamespace, bool linkingMainExecutable,
 			  bool hoistImplicitPublicDylibs, const ld::VersionSet& cmdLinePlatforms, bool allowWeakImports,
 			  bool allowSimToMacOSX, bool addVers, bool buildingForSimulator, bool logAllFiles,
-			  const char* targetInstallPath, bool indirectDylib, bool usingBitcode, bool internalSDK)
+			  const char* targetInstallPath, bool indirectDylib, bool usingBitcode, bool internalSDK,
+			  bool fromSDK, bool platformMismatchesAreWarning)
 	: Base(strdup(path), mTime, ord, cmdLinePlatforms, allowWeakImports, linkingFlatNamespace,
 		   hoistImplicitPublicDylibs, allowSimToMacOSX, addVers), _fileLength(fileLength), _linkeditStartOffset(0)
 {
@@ -140,6 +141,8 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 	const macho_linkedit_data_command<P>* exportsTrie = nullptr;
 	const macho_nlist<P>* symbolTable = nullptr;
 	const macho_symtab_command<P>* symtab = nullptr;
+	const macho_sub_client_command<P>* subClient = nullptr;
+	const macho_sub_framework_command<P>* subFramework = nullptr;
 	const char*	strings = nullptr;
 	bool compressedLinkEdit = false;
 	uint32_t dependentLibCount = 0;
@@ -196,10 +199,16 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 				++dependentLibCount;
 				break;
 			case LC_SUB_FRAMEWORK:
-				this->_parentUmbrella = strdup(((macho_sub_framework_command<P>*)cmd)->umbrella());
+                subFramework = (macho_sub_framework_command<P>*)cmd;
+                if ( subFramework->umbrella_offset() > cmd->cmdsize() )
+                    throwf("subframework name offset (%u) outside its size (%u)", subFramework->umbrella_offset(), cmd->cmdsize());
+				this->_parentUmbrella = strdup(subFramework->umbrella());
 				break;
 			case LC_SUB_CLIENT:
-				this->_allowableClients.push_back(strdup(((macho_sub_client_command<P>*)cmd)->client()));
+                subClient = (macho_sub_client_command<P>*)cmd;
+                if ( subClient->client_offset() > cmd->cmdsize() )
+                    throwf("subclient name offset (%u) outside its size (%u)", subClient->client_offset(), cmd->cmdsize());
+				this->_allowableClients.push_back(strdup(subClient->client()));
 				// <rdar://problem/20627554> Don't hoist "public" (in /usr/lib/) dylibs that should not be directly linked
 				this->_hasPublicInstallName = false;
 				break;
@@ -224,6 +233,8 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 				// check for Objective-C info
 				if ( strncmp(((macho_segment_command<P>*)cmd)->segname(), objCInfoSegmentName(), 6) == 0 ) {
 					const macho_segment_command<P>* segment = (macho_segment_command<P>*)cmd;
+					if ( segment->cmdsize() != (sizeof(macho_segment_command<P>) + segment->nsects() * sizeof(macho_section_content<P>)) )
+						throwf("segment %s load command size does not match nsects", segment->segname());
 					const macho_section<P>* const sectionsStart = (macho_section<P>*)((char*)segment + sizeof(macho_segment_command<P>));
 					const macho_section<P>* const sectionsEnd = &sectionsStart[segment->nsects()];
 					for (const macho_section<P>* sect=sectionsStart; sect < sectionsEnd; ++sect) {
@@ -236,6 +247,8 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 							// #define OBJC_IMAGE_GC_ONLY       4
 						        // #define OBJC_IMAGE_IS_SIMULATED  32
 							//
+							if ( (sect->offset()+sect->size()) > fileLength )
+								throwf("section %s file offset too large", objCInfoSectionName());
 							const uint32_t* contents = (uint32_t*)(&fileContent[sect->offset()]);
 							if ( (sect->size() >= 8) && (contents[0] == 0) ) {
 								uint32_t flags = E::get32(contents[1]);
@@ -264,7 +277,7 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 	}
 
 	// check cross-linking
-	cmdLinePlatforms.checkDylibCrosslink(lcPlatforms, path, "dylib", internalSDK, indirectDylib, usingBitcode);
+	cmdLinePlatforms.checkDylibCrosslink(lcPlatforms, path, "dylib", internalSDK, indirectDylib, usingBitcode, _isUnzipperedTwin, _dylibInstallPath, fromSDK, platformMismatchesAreWarning);
 
 	// figure out if we need to examine dependent dylibs
 	// with compressed LINKEDIT format, MH_NO_REEXPORTED_DYLIBS can be trusted
@@ -286,14 +299,16 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 					// with new linkedit format only care about LC_REEXPORT_DYLIB
 					if ( compressedLinkEdit && !linkingFlatNamespace ) 
 						break;
+					[[clang::fallthrough]];
 				case LC_REEXPORT_DYLIB:
-					++reExportDylibCount;
 					if ( dylibCmd->name_offset() > cmdLength )
 						throwf("malformed mach-o: LC_*_DYLIB load command has offset (%u) outside its size (%u)", dylibCmd->name_offset(), cmdLength);
 					if ( (dylibCmd->name_offset() + strlen(dylibCmd->name()) + 1) > cmdLength )
 						throwf("malformed mach-o: LC_*_DYLIB load command string extends beyond end of load command");
 					const char *path = strdup(dylibCmd->name());
 					bool reExport = (cmd->cmd() == LC_REEXPORT_DYLIB);
+					if (reExport)
+						++reExportDylibCount;
 					if ( (targetInstallPath == nullptr) || (strcmp(targetInstallPath, path) != 0) )
 						this->_dependentDylibs.emplace_back(path, reExport);
 					break;
@@ -366,12 +381,14 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 	}
 
 	if ( symtab != nullptr ) {
-		// DARLING: a dylib with no symbols (one that only re-exports others)
-		// has symoff 0, as ld64 itself writes it; an empty table is nowhere.
 		if ( (symtab->nsyms() != 0) && (symtab->symoff() < _linkeditStartOffset) )
 			throwf("malformed mach-o, symbol table not in __LINKEDIT");
 		if ( symtab->stroff() < _linkeditStartOffset )
 			throwf("malformed mach-o, symbol table strings not in __LINKEDIT");
+		if ( dynamicInfo != nullptr ) {
+			if ( (dynamicInfo->iextdefsym()+dynamicInfo->nextdefsym()) > symtab->nsyms() )
+				throwf("malformed mach-o, indirect symbol table nextdefsym exceeds nsyms");
+		}
 	}
 
 	// if linking flat and this is a flat dylib, create one atom that references all imported symbols
@@ -383,7 +400,7 @@ File<A>::File(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 		for (const macho_nlist<P>* sym=start; sym < end; ++sym) {
 			importNames.push_back(&strings[sym->n_strx()]);
 		}
-		this->_importAtom = new generic::dylib::ImportAtom<A>(*this, importNames);
+		this->_importAtom = new generic::dylib::ImportAtom(*this, importNames);
 	}
 
 	// build hash table
@@ -408,14 +425,14 @@ void File<A>::buildExportHashTableFromSymbolTable(const macho_dysymtab_command<P
 			fprintf(stderr, "ld: building hashtable of %u toc entries for %s\n", dynamicInfo->nextdefsym(), this->path());
 		const macho_nlist<P>* start = &symbolTable[dynamicInfo->iextdefsym()];
 		const macho_nlist<P>* end = &start[dynamicInfo->nextdefsym()];
-		this->_atoms.reserve(dynamicInfo->nextdefsym()); // set initial bucket count
+		this->reservedSymbolSpace(dynamicInfo->nextdefsym()); // set initial bucket count
 		for (const macho_nlist<P>* sym=start; sym < end; ++sym) {
 			this->addSymbol(&strings[sym->n_strx()], (sym->n_desc() & N_WEAK_DEF) != 0, false, sym->n_value());
 		}
 	}
 	else {
 		int32_t count = dynamicInfo->ntoc();
-		this->_atoms.reserve(count); // set initial bucket count
+		this->reservedSymbolSpace(count); // set initial bucket count
 		if ( this->_s_logHashtable )
 			fprintf(stderr, "ld: building hashtable of %u entries for %s\n", count, this->path());
 		const auto* toc = reinterpret_cast<const dylib_table_of_contents*>(fileContent + dynamicInfo->tocoff());
@@ -441,7 +458,7 @@ void File<A>::buildExportHashTableFromExportInfo(uint32_t exportsOffset, uint32_
 	if ( exportsSize > 0 ) {
 		const uint8_t* start = fileContent + exportsOffset;
 		const uint8_t* end = &start[exportsSize];
-		if ( (exportsOffset + exportsSize) > _fileLength )
+		if ( ((uint64_t)exportsOffset + (uint64_t)exportsSize) > _fileLength )
 			throwf("malformed mach-o dylib, exports trie extends beyond end of file");
 		std::vector<mach_o::trie::Entry> list;
 		parseTrie(start, end, list);
@@ -457,14 +474,19 @@ template <typename A>
 void File<A>::addSymbol(const char* name, bool weakDef, bool tlv, pint_t address)
 {
 	__block uint32_t linkMinOSVersion = 0;
+	__block ld::Platform linkPlatform = ld::Platform::unknown;
 
 	this->platforms().forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool &stop) {
 		//FIXME hack to handle symbol versioning in a zippered world.
 		//This will need to be rethought
-		if (linkMinOSVersion == 0)
+		if (linkMinOSVersion == 0) {
 			linkMinOSVersion = minVersion;
-		if (platform == ld::Platform::macOS)
+			linkPlatform = platform;
+		}
+		if (platform == ld::Platform::macOS) {
 			linkMinOSVersion = minVersion;
+			linkPlatform = platform;
+		}
 	});
 
 	// symbols that start with $ld$ are meta-data to the static linker
@@ -473,7 +495,9 @@ void File<A>::addSymbol(const char* name, bool weakDef, bool tlv, pint_t address
 		//    $ld$ <action> $ <condition> $ <symbol-name>
 		const char* symAction = &name[4];
 		const char* symCond = strchr(symAction, '$');
+		// $ld$previous$/tmp/vers0.dylib$$1$10.0$10.4$_testSymbol$
 		if ( symCond != nullptr ) {
+			// FIXME: Once $ld$previous is submitted and documented we should issue warnings for $ld$add, $ld$hide, etc
 			char curOSVers[16];
 			sprintf(curOSVers, "$os%d.%d$", (linkMinOSVersion >> 16), ((linkMinOSVersion >> 8) & 0xFF));
 			if ( strncmp(symCond, curOSVers, strlen(curOSVers)) == 0 ) {
@@ -519,10 +543,7 @@ void File<A>::addSymbol(const char* name, bool weakDef, bool tlv, pint_t address
 
 	// add symbol as possible export if we are not supposed to ignore it
 	if ( this->_ignoreExports.count(name) == 0 ) {
-		typename Base::AtomAndWeak bucket = { nullptr, weakDef, tlv, address };
-		if ( this->_s_logHashtable )
-			fprintf(stderr, "  adding %s to hash table for %s\n", name, this->path());
-		this->_atoms[strdup(name)] = bucket;
+		addExportedSymbol(name,  weakDef, tlv, address);
 	}
 }
 
@@ -556,14 +577,15 @@ public:
 	static uint8_t			loadCommandSizeMask();
 	static ld::dylib::File*	parse(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 								  time_t mTime, ld::File::Ordinal ordinal, const Options& opts,
-								  bool indirectDylib)
+								  bool indirectDylib, bool fromSDK)
 	{
 		return new File<A>(fileContent, fileLength, path, mTime, ordinal, opts.flatNamespace(),
 						   opts.linkingMainExecutable(), opts.implicitlyLinkIndirectPublicDylibs(),
 						   opts.platforms(), opts.allowWeakImports(),
 						   opts.allowSimulatorToLinkWithMacOSX(), opts.addVersionLoadCommand(),
 						   opts.targetIOSSimulator(), opts.logAllFiles(), opts.installPath(),
-						   indirectDylib, opts.bundleBitcode(), opts.internalSDK());
+						   indirectDylib, opts.bundleBitcode(), opts.internalSDK(), fromSDK,
+						   opts.platformMismatchesAreWarning());
 	}
 
 };
@@ -572,8 +594,9 @@ template <> uint8_t Parser<x86>::loadCommandSizeMask()		{ return 0x03; }
 template <> uint8_t Parser<x86_64>::loadCommandSizeMask()	{ return 0x07; }
 template <> uint8_t Parser<arm>::loadCommandSizeMask()		{ return 0x03; }
 template <> uint8_t Parser<arm64>::loadCommandSizeMask()	{ return 0x07; }
-template <> uint8_t Parser<ppc>::loadCommandSizeMask()		{ return 0x03; }
-template <> uint8_t Parser<ppc64>::loadCommandSizeMask()	{ return 0x07; }
+#if SUPPORT_ARCH_arm64_32
+template <> uint8_t Parser<arm64_32>::loadCommandSizeMask()	{ return 0x03; }
+#endif
 
 template <typename A>
 ld::Platform Parser<A>::findPlatform(const macho_header<P>* header, uint64_t fileLength, uint32_t* minOsVers)
@@ -677,7 +700,7 @@ bool Parser<arm>::validFile(const uint8_t* fileContent, bool executableOrDylibor
 		return false;
 	if ( header->cputype() != CPU_TYPE_ARM )
 		return false;
-	if ( subTypeMustMatch && (header->cpusubtype() != subType) )
+	if ( subTypeMustMatch && (header->cpusubtype() != (subType & ~CPU_SUBTYPE_MASK)) )
 		return false;
 	switch ( header->filetype() ) {
 		case MH_DYLIB:
@@ -708,6 +731,13 @@ bool Parser<arm64>::validFile(const uint8_t* fileContent, bool executableOrDylib
 		return false;
 	if ( header->cputype() != CPU_TYPE_ARM64 )
 		return false;
+	// <rdar://problem/62555624> arm can link with arm64e, but not the other way around
+	if ( (subType & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E ) {
+		if ( header->cpusubtype() != subType )
+			return false;
+	}
+	if ( subTypeMustMatch && (header->cpusubtype() != (subType & ~CPU_SUBTYPE_MASK)) )
+		return false;
 	switch ( header->filetype() ) {
 		case MH_DYLIB:
 		case MH_DYLIB_STUB:
@@ -727,7 +757,36 @@ bool Parser<arm64>::validFile(const uint8_t* fileContent, bool executableOrDylib
 	}
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+bool Parser<arm64_32>::validFile(const uint8_t* fileContent, bool executableOrDyliborBundle, bool subTypeMustMatch, uint32_t subType)
+{
+	const macho_header<P>* header = (const macho_header<P>*)fileContent;
+	if ( header->magic() != MH_MAGIC )
+		return false;
+	if ( header->cputype() != CPU_TYPE_ARM64_32 )
+		return false;
+	switch ( header->filetype() ) {
+		case MH_DYLIB:
+		case MH_DYLIB_STUB:
+			return true;
+		case MH_BUNDLE:
+			if ( executableOrDyliborBundle )
+				return true;
+			else
+				throw "can't link with bundle (MH_BUNDLE) only dylibs (MH_DYLIB)";
+		case MH_EXECUTE:
+			if ( executableOrDyliborBundle )
+				return true;
+			else
+				throw "can't link with a main executable";
+		default:
+			return false;
+	}
+}
+#endif
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <>
 bool Parser<ppc>::validFile(const uint8_t* fileContent, bool executableOrDyliborBundle, bool subTypeMustMatch, uint32_t subType)
 {
@@ -803,6 +862,7 @@ const char* Parser<ppc64>::fileKind(const uint8_t* fileContent)
 		return nullptr;
 	return "ppc64";
 }
+#endif // SUPPORT_ARCH_ppc
 
 bool isDylibFile(const uint8_t* fileContent, uint64_t fileLength, cpu_type_t* result, cpu_subtype_t* subResult, ld::Platform* platform, uint32_t* minOsVers)
 {
@@ -834,20 +894,15 @@ bool isDylibFile(const uint8_t* fileContent, uint64_t fileLength, cpu_type_t* re
 		*platform = Parser<arm64>::findPlatform(header, fileLength, minOsVers);
 		return true;
 	}
-	if ( Parser<ppc>::validFile(fileContent, false) ) {
-		*result = CPU_TYPE_POWERPC;
-		const auto* header = reinterpret_cast<const macho_header<Pointer32<BigEndian>>*>(fileContent);
-		*subResult = header->cpusubtype();
-		*platform = Parser<ppc>::findPlatform(header, fileLength, minOsVers);
+#if SUPPORT_ARCH_arm64_32
+	if ( Parser<arm64_32>::validFile(fileContent, false) ) {
+		*result = CPU_TYPE_ARM64_32;
+		*subResult = CPU_SUBTYPE_ARM64_32_V8;
+		const auto* header = reinterpret_cast<const macho_header<Pointer32<LittleEndian>>*>(fileContent);
+		*platform = Parser<arm64_32>::findPlatform(header, fileLength, minOsVers);
 		return true;
 	}
-	if ( Parser<ppc64>::validFile(fileContent, false) ) {
-		*result = CPU_TYPE_POWERPC64;
-		const auto* header = reinterpret_cast<const macho_header<Pointer64<BigEndian>>*>(fileContent);
-		*subResult = header->cpusubtype();
-		*platform = Parser<ppc64>::findPlatform(header, fileLength, minOsVers);
-		return true;
-	}
+#endif
 	return false;
 }
 
@@ -902,6 +957,18 @@ const char* Parser<arm64>::fileKind(const uint8_t* fileContent)
 }
 #endif
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+const char* Parser<arm64_32>::fileKind(const uint8_t* fileContent)
+{
+  const macho_header<P>* header = (const macho_header<P>*)fileContent;
+  if ( header->magic() != MH_MAGIC )
+    return NULL;
+  if ( header->cputype() != CPU_TYPE_ARM64_32 )
+    return NULL;
+  return "arm64_32";
+}
+#endif
 
 //
 // used by linker is error messages to describe mismatched files
@@ -922,19 +989,18 @@ const char* archName(const uint8_t* fileContent)
 		return Parser<arm64>::fileKind(fileContent);
 	}
 #endif
-	if ( Parser<ppc>::validFile(fileContent, true) ) {
-		return Parser<ppc>::fileKind(fileContent);
+#if SUPPORT_ARCH_arm64_32
+	if ( Parser<arm64_32>::validFile(fileContent, true) ) {
+		return Parser<arm64_32>::fileKind(fileContent);
 	}
-	if ( Parser<ppc64>::validFile(fileContent, true) ) {
-		return Parser<ppc64>::fileKind(fileContent);
-	}
+#endif
 	return nullptr;
 }
 
 
 static ld::dylib::File* parseAsArchitecture(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 											time_t modTime, const Options& opts, ld::File::Ordinal ordinal,
-											bool bundleLoader, bool indirectDylib,
+											bool bundleLoader, bool indirectDylib, bool fromSDK,
 											cpu_type_t architecture, cpu_subtype_t subArchitecture)
 {
 	bool subTypeMustMatch = opts.enforceDylibSubtypesMatch();
@@ -942,27 +1008,34 @@ static ld::dylib::File* parseAsArchitecture(const uint8_t* fileContent, uint64_t
 #if SUPPORT_ARCH_x86_64
 		case CPU_TYPE_X86_64:
 			if ( Parser<x86_64>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
-				return Parser<x86_64>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
-				break;
+				return Parser<x86_64>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib, fromSDK);
+			break;
 #endif
 #if SUPPORT_ARCH_i386
 		case CPU_TYPE_I386:
 			if ( Parser<x86>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
-				return Parser<x86>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
-				break;
+				return Parser<x86>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib, fromSDK);
+			break;
 #endif
 #if SUPPORT_ARCH_arm_any
 		case CPU_TYPE_ARM:
 			if ( Parser<arm>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
-				return Parser<arm>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
-				break;
+				return Parser<arm>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib, fromSDK);
+			break;
 #endif
 #if SUPPORT_ARCH_arm64
 		case CPU_TYPE_ARM64:
 			if ( Parser<arm64>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
-				return Parser<arm64>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
-				break;
+				return Parser<arm64>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib, fromSDK);
+			break;
 #endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			if ( Parser<arm64_32>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
+				return Parser<arm64_32>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib, fromSDK);
+			break;
+#endif
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case CPU_TYPE_POWERPC:
 			if ( Parser<ppc>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
 				return Parser<ppc>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
@@ -971,6 +1044,7 @@ static ld::dylib::File* parseAsArchitecture(const uint8_t* fileContent, uint64_t
 			if ( Parser<ppc64>::validFile(fileContent, bundleLoader, subTypeMustMatch, subArchitecture) )
 				return Parser<ppc64>::parse(fileContent, fileLength, path, modTime, ordinal, opts, indirectDylib);
 			break;
+#endif // SUPPORT_ARCH_ppc
 	}
 	return nullptr;
 }
@@ -980,18 +1054,18 @@ static ld::dylib::File* parseAsArchitecture(const uint8_t* fileContent, uint64_t
 //
 ld::dylib::File* parse(const uint8_t* fileContent, uint64_t fileLength, const char* path,
 					   time_t modtime, const Options& opts, ld::File::Ordinal ordinal,
-					   bool bundleLoader, bool indirectDylib)
+					   bool bundleLoader, bool indirectDylib, bool fromSDK)
 {
 	// First make sure we are even a dylib with a known arch.  If we aren't then there's no point in continuing.
 	if (!archName(fileContent))
 		return nullptr;
 
-	auto file = parseAsArchitecture(fileContent, fileLength, path, modtime, opts, ordinal, bundleLoader, indirectDylib, opts.architecture(), opts.subArchitecture());
+	auto file = parseAsArchitecture(fileContent, fileLength, path, modtime, opts, ordinal, bundleLoader, indirectDylib, fromSDK, opts.architecture(), opts.subArchitecture());
 
 	// If we've been provided with an architecture we can fall back to, try to parse the dylib as that instead.
 	if (!file && opts.fallbackArchitecture()) {
 		warning("architecture %s not present in dylib file %s, attempting fallback", opts.architectureName(), path);
-		file = parseAsArchitecture(fileContent, fileLength, path, modtime, opts, ordinal, bundleLoader, indirectDylib, opts.fallbackArchitecture(), opts.fallbackSubArchitecture());
+		file = parseAsArchitecture(fileContent, fileLength, path, modtime, opts, ordinal, bundleLoader, indirectDylib, fromSDK, opts.fallbackArchitecture(), opts.fallbackSubArchitecture());
 	}
 		
 	return file;

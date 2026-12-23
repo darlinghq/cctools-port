@@ -88,6 +88,7 @@ public:
 												_minOSVersion(0),
 												_canScatterAtoms(false),
 												_hasllvmProfiling(false),
+												_objcHasSignedClassROs(false),
 												_objcHasCategoryClassPropertiesField(false),
 												_srcKind(kSourceUnknown) { }
 	virtual									~File();
@@ -100,9 +101,11 @@ public:
 
 	// overrides of ld::relocatable::File 
 	virtual bool										hasObjC() const					{ return _hasObjC; }
+	virtual bool										objcHasSignedClassROs() const   { return _objcHasSignedClassROs; }
 	virtual bool										objcHasCategoryClassPropertiesField() const 
     																					{ return _objcHasCategoryClassPropertiesField; }
 	virtual uint32_t									cpuSubType() const				{ return _cpuSubType; }
+	virtual uint8_t										cpuSubTypeFlags() const			{ return _cpuSubTypeFlags; }
 	virtual DebugInfoKind								debugInfo() const				{ return _debugInfoKind; }
 	virtual const std::vector<ld::relocatable::File::Stab>*	stabs() const				{ return &_stabs; }
 	virtual bool										canScatterAtoms() const			{ return _canScatterAtoms; }
@@ -145,14 +148,17 @@ private:
 	const macho_section<P>*					_dwarfDebugAbbrevSect;
 	const macho_section<P>*					_dwarfDebugLineSect;
 	const macho_section<P>*					_dwarfDebugStringSect;
+	const macho_section<P>*					_dwarfDebugStringOffsSect;
 	bool									_hasObjC;
 	uint8_t									_swiftVersion;
 	uint16_t								_swiftLanguageVersion;
 	uint32_t								_cpuSubType;
+	uint8_t									_cpuSubTypeFlags;
 	uint32_t								_minOSVersion;
 	ld::VersionSet							_platforms;
 	bool									_canScatterAtoms;
 	bool									_hasllvmProfiling;
+	bool									_objcHasSignedClassROs;
 	bool									_objcHasCategoryClassPropertiesField;
 	std::vector<std::vector<const char*> >	_linkerOptions;
 	std::unique_ptr<ld::Bitcode>			_bitcode;
@@ -191,6 +197,8 @@ public:
 	virtual bool					canCoalesceWith(const class Atom<A>* atom, const ld::Atom& rhs, 
 													const ld::IndirectBindingTable& ind) const { return false; }
 	virtual	bool					ignoreLabel(const char* label) const { return false; }
+	        void                    targetFromExternReloc(class Parser<A>& parser, typename Parser<A>::SourceLocation& src,
+														  const macho_relocation_info<P>* reloc, typename Parser<A>::TargetDesc& target);
 	static const char*				makeSectionName(const macho_section<typename A::P>* s);
 
 protected:	
@@ -202,7 +210,9 @@ protected:
 								_beginAtoms(NULL), _endAtoms(NULL), _hasAliases(false) { }
 
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 	bool	addRelocFixup_powerpc(class Parser<A>& parser,const macho_relocation_info<typename A::P>* reloc);
+#endif // SUPPORT_ARCH_ppc
 	Atom<A>*						findContentAtomByAddress(pint_t addr, class Atom<A>* start, class Atom<A>* end);
 	uint32_t						x86_64PcRelOffset(uint8_t r_type);
 	void							addLOH(class Parser<A>& parser, int kind, int count, const uint64_t addrs[]);
@@ -211,13 +221,13 @@ protected:
 	static bool						writable(const macho_section<typename A::P>* s);
 	static bool						exectuable(const macho_section<typename A::P>* s);
 	static ld::Section::Type		sectionType(const macho_section<typename A::P>* s);
-	
+
 	File<A>&						_file;
 	const macho_section<P>*			_machOSection;
 	class Atom<A>*					_beginAtoms;
 	class Atom<A>*					_endAtoms;
 	bool							_hasAliases;
-	std::set<const class Atom<A>*>	_altEntries;
+	ld::Set<const class Atom<A>*>	_altEntries;
 };
 
 
@@ -275,7 +285,7 @@ public:
 	typedef typename A::P::uint_t			pint_t;
 	typedef libunwind::CFI_Atom_Info<OAS>	CFI_Atom_Info;
 	
-	void				cfiParse(class Parser<A>& parser, uint8_t* buffer, CFI_Atom_Info cfiArray[], uint32_t& cfiCount, const pint_t cuStarts[], uint32_t cuCount);
+	void				cfiParse(class Parser<A>& parser, uint8_t* buffer, CFI_Atom_Info cfiArray[], uint32_t& cfiCount, const ld::Set<pint_t>& cuStarts, bool canEncodeToDwarf);
 	bool				needsRelocating();
 
 	static bool			bigEndian();
@@ -639,10 +649,10 @@ private:
 
 
 template <typename A>
-class ObjC2CategoryListSection : public FixedSizeSection<A>
+class ObjC2ClassOrCategoryListSection : public FixedSizeSection<A>
 {
 public:
-						ObjC2CategoryListSection(Parser<A>& parser, File<A>& f, const macho_section<typename A::P>* s)
+						ObjC2ClassOrCategoryListSection(Parser<A>& parser, File<A>& f, const macho_section<typename A::P>* s)
 							: FixedSizeSection<A>(parser, f, s) {}
 protected:
 	typedef typename A::P::uint_t	pint_t;
@@ -757,22 +767,12 @@ public:
 															{ if ( _hash == 0 ) _hash = sect().contentHash(this, ind); return _hash; }
 	virtual bool								canCoalesceWith(const ld::Atom& rhs, const ld::IndirectBindingTable& ind) const 
 															{ return sect().canCoalesceWith(this, rhs, ind); }
-#ifdef DARLING
-	// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 	virtual ld::Fixup::iterator					fixupsBegin() const	{ return machofile()._fixups.data() + _fixupsStartIndex; }
 	virtual ld::Fixup::iterator					fixupsEnd()	const	{ return machofile()._fixups.data() + (_fixupsStartIndex+_fixupsCount); }
 	virtual ld::Atom::UnwindInfo::iterator		beginUnwind() const	{ return machofile()._unwindInfos.data() + _unwindInfoStartIndex; }
 	virtual ld::Atom::UnwindInfo::iterator		endUnwind()	const	{ return machofile()._unwindInfos.data() + (_unwindInfoStartIndex+_unwindInfoCount);  }
 	virtual ld::Atom::LineInfo::iterator		beginLineInfo() const{ return machofile()._lineInfos.data() + _lineInfoStartIndex; }
 	virtual ld::Atom::LineInfo::iterator		endLineInfo() const { return machofile()._lineInfos.data() + (_lineInfoStartIndex+_lineInfoCount);  }
-#else // !DARLING
-	virtual ld::Fixup::iterator					fixupsBegin() const	{ return &machofile()._fixups[_fixupsStartIndex]; }
-	virtual ld::Fixup::iterator					fixupsEnd()	const	{ return &machofile()._fixups[_fixupsStartIndex+_fixupsCount]; }
-	virtual ld::Atom::UnwindInfo::iterator		beginUnwind() const	{ return &machofile()._unwindInfos[_unwindInfoStartIndex]; }
-	virtual ld::Atom::UnwindInfo::iterator		endUnwind()	const	{ return &machofile()._unwindInfos[_unwindInfoStartIndex+_unwindInfoCount];  }
-	virtual ld::Atom::LineInfo::iterator		beginLineInfo() const{ return &machofile()._lineInfos[_lineInfoStartIndex]; }
-	virtual ld::Atom::LineInfo::iterator		endLineInfo() const { return &machofile()._lineInfos[_lineInfoStartIndex+_lineInfoCount];  }
-#endif // DARLING
 	virtual void								setFile(const ld::File* f);
 
 private:
@@ -795,8 +795,7 @@ public:
 			void								setLineInfoRange(uint32_t s, uint32_t c);
 			bool								roomForMoreLineInfoCount() { return (_lineInfoCount < ((1<<kLineInfoCountBits)-1)); }
 			void								incrementLineInfoCount() { assert(roomForMoreLineInfoCount()); ++_lineInfoCount; }
-			void								incrementFixupCount() { if (_fixupsCount == ((1 << kFixupCountBits)-1)) 
-																			throwf("too may fixups in %s", name()); ++_fixupsCount; }
+			void								incrementFixupCount() { if (_fixupsCount == ((1 << kFixupCountBits)-1)) { throwf("too may fixups in %s", name()); } ++_fixupsCount; }
 			const uint8_t*						contentPointer() const;
 			uint32_t							fixupCount() const { return _fixupsCount; }
 			void								verifyAlignment(const macho_section<typename A::P>&) const;
@@ -857,11 +856,11 @@ private:
 												_lineInfoCount			: kLineInfoCountBits,
 												_unwindInfoCount		: kUnwindInfoCountBits;
 												
-	static std::map<const ld::Atom*, const ld::File*> _s_fileOverride;
+	static ld::Map<const ld::Atom*, const ld::File*> _s_fileOverride;
 };
 
 template <typename A>
-std::map<const ld::Atom*, const ld::File*> Atom<A>::_s_fileOverride;
+ld::Map<const ld::Atom*, const ld::File*> Atom<A>::_s_fileOverride;
 
 template <typename A>
 void Atom<A>::setFile(const ld::File* f) {
@@ -871,7 +870,7 @@ void Atom<A>::setFile(const ld::File* f) {
 template <typename A>
 const ld::File* Atom<A>::file() const
 {
-	std::map<const ld::Atom*, const ld::File*>::iterator pos = _s_fileOverride.find(this);
+	auto pos = _s_fileOverride.find(this);
 	if ( pos != _s_fileOverride.end() )
 		return pos->second;
 		
@@ -962,6 +961,16 @@ void Atom<arm64>::verifyAlignment(const macho_section<P>& sect) const
 }
 #endif
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void Atom<arm64_32>::verifyAlignment(const macho_section<P>& sect) const
+{
+	if ( (this->section().type() == ld::Section::typeCode) && (sect.size() != 0) ) {
+		if ( ((_objAddress % 4) != 0) || (this->alignment().powerOf2 < 2) )
+			warning("arm64 function not 4-byte aligned: %s from %s", this->name(), this->file()->path());
+	}
+}
+#endif
 
 template <typename A>
 void Atom<A>::verifyAlignment(const macho_section<P>&) const
@@ -1009,7 +1018,7 @@ public:
 	static bool										validFile(const uint8_t* fileContent, bool subtypeMustMatch=false, 
 																cpu_subtype_t subtype=0);
 	static const char*								fileKind(const uint8_t* fileContent);
-	static ld::Platform								findPlatform(const macho_header<typename A::P>* header,  uint64_t fileLength, uint32_t* minOsVers);
+	static void										findPlatforms(const macho_header<typename A::P>* header,  uint64_t fileLength, ld::VersionSet& platformsFound);
 	static bool										hasObjC2Categories(const uint8_t* fileContent);
 	static bool										hasObjC1Categories(const uint8_t* fileContent);
 	static bool										getNonLocalSymbols(const uint8_t* fileContnet, std::vector<const char*> &syms);
@@ -1138,19 +1147,8 @@ public:
 	uint32_t										absoluteSymbolCount() { return _absoluteSymbolCount; }
 
 	uint32_t										fileLength() const { return _fileLength; }
-	bool											hasStubsSection() { return !_stubSections.empty(); }
-	// Old object files (e.g. crt1.o from the Mac OS X 10.4 SDK) can contain several
-	// S_SYMBOL_STUBS sections (__symbol_stub, __picsymbol_stub, __symbol_stub1)
-	const macho_section<P>*							stubSectionForNum(unsigned int sectNum) {
-														for (const auto& s : _stubSections)
-															if ( s.first == sectNum ) return s.second;
-														return NULL;
-													}
-	const macho_section<P>*							stubSectionForAddress(pint_t addr) {
-														for (const auto& s : _stubSections)
-															if ( (s.second->addr() <= addr) && (addr < (s.second->addr()+s.second->size())) ) return s.second;
-														return NULL;
-													}
+	bool											hasStubsSection() { return (_stubsSectionNum != 0); }
+	unsigned int									stubsSectionNum() { return _stubsSectionNum; }
 	void											addDtraceExtraInfos(const SourceLocation& src, const char* provider);
 	const char*										scanSymbolTableForAddress(uint64_t addr);
 	bool											warnUnwindConversionProblems() { return _warnUnwindConversionProblems; }
@@ -1160,6 +1158,7 @@ public:
 	bool											verboseOptimizationHints() { return _verboseOptimizationHints; }
 	bool											neverConvertDwarf() { return _neverConvertDwarf; }
 	bool											armUsesZeroCostExceptions() { return _armUsesZeroCostExceptions; }
+	bool											avoidMisalignedPointers() { return _avoidMisalignedPointers; }
 	uint8_t											maxDefaultCommonAlignment() { return _maxDefaultCommonAlignment; }
 
 
@@ -1185,7 +1184,7 @@ public:
 		bool					next(Parser<A>& parser, const Section<A>& sect, uint32_t sectNum, pint_t startAddr, pint_t endAddr, 
 										pint_t* addr, pint_t* size, const macho_nlist<P>** sym);
 		pint_t					peek(Parser<A>& parser, pint_t startAddr, pint_t endAddr);
-		void					beginSection() { newSection = true; symIndex = 0; }
+		void					beginSection() { newSection = true; symIndex = 0; cfiIndex = 0; }
 		
 		const uint32_t* const		sortedSymbolIndexes;
 		const uint32_t				sortedSymbolCount;
@@ -1215,7 +1214,7 @@ private:
 	
 	enum SectionType { sectionTypeIgnore, sectionTypeLiteral4, sectionTypeLiteral8, sectionTypeLiteral16, 
 						sectionTypeNonLazy, sectionTypeCFI, sectionTypeCString, sectionTypeCStringPointer, 
-						sectionTypeUTF16Strings, sectionTypeCFString, sectionTypeObjC2ClassRefs, typeObjC2CategoryList,
+						sectionTypeUTF16Strings, sectionTypeCFString, sectionTypeObjC2ClassRefs, typeObjC2List,
 						sectionTypeObjC1Classes, sectionTypeSymboled, sectionTypeObjC1ClassRefs,
 						sectionTypeTentativeDefinitions, sectionTypeAbsoluteSymbols, sectionTypeTLVDefs,
 						sectionTypeCompactUnwind, sectionTypeTLVPointers};
@@ -1266,7 +1265,9 @@ private:
 	bool											read_comp_unit(const char ** name, const char ** comp_dir,
 																								uint64_t *stmt_list);
 	pint_t											realAddr(pint_t addr);
-	const char*										getDwarfString(uint64_t form, const uint8_t*& p);
+	const char*										getDwarfString(uint64_t form, const uint8_t*& p, bool dwarf64);
+	const char* 									getStrxString(uint64_t idx, bool dwarf64);
+
 	uint64_t										getDwarfOffset(uint64_t form, const uint8_t*& di, bool dwarf64);
 	bool											skip_form(const uint8_t ** offset, const uint8_t * end, 
 																uint64_t form, uint8_t addr_size, bool dwarf64);
@@ -1317,8 +1318,12 @@ private:
 	bool										_armUsesZeroCostExceptions;
 	bool										_treateBitcodeAsData;
 	bool										_usingBitcode;
+	bool										_forceHidden;
+	bool										_platformMismatchesAreWarning;
+	bool										_avoidMisalignedPointers;
 	uint8_t										_maxDefaultCommonAlignment;
-	std::vector<std::pair<unsigned int, const macho_section<P>*>>	_stubSections;
+	unsigned int								_stubsSectionNum;
+	const macho_section<P>*						_stubsMachOSection;
 	std::vector<const char*>					_dtraceProviderInfo;
 	std::vector<FixupInAtom>					_allFixups;
 #if SUPPORT_ARCH_arm64e
@@ -1346,10 +1351,13 @@ Parser<A>::Parser(const uint8_t* fileContent, uint64_t fileLength, const char* p
 			_overlappingSymbols(false), _warnUnwindConversionProblems(convertDUI), _hasDataInCodeLabels(false),
 			_keepDwarfUnwind(keepDwarfUnwind), _forceDwarfConversion(forceDwarfConversion),
 			_neverConvertDwarf(neverConvertDwarf),
-			_verboseOptimizationHints(verboseOptimizationHints)
+			_verboseOptimizationHints(verboseOptimizationHints), _forceHidden(false),
+			_platformMismatchesAreWarning(false), _avoidMisalignedPointers(false),
+			_stubsSectionNum(0), _stubsMachOSection(NULL)
 {
 }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <>
 bool Parser<ppc>::validFile(const uint8_t* fileContent, bool, cpu_subtype_t)
 {
@@ -1375,6 +1383,7 @@ bool Parser<ppc64>::validFile(const uint8_t* fileContent, bool, cpu_subtype_t)
 		return false;
 	return true;
 }
+#endif // SUPPORT_ARCH_ppc
 
 template <>
 bool Parser<x86>::validFile(const uint8_t* fileContent, bool, cpu_subtype_t)
@@ -1434,44 +1443,40 @@ bool Parser<arm64>::validFile(const uint8_t* fileContent, bool subtypeMustMatch,
 		return false;
 	if ( header->filetype() != MH_OBJECT )
 		return false;
-	if ( subtypeMustMatch && (header->cpusubtype() != (uint32_t)subtype) )
+	if ( subtypeMustMatch && (header->cpusubtype() != (subtype & ~CPU_SUBTYPE_MASK)) )
 		return false;
 	return true;
 }
 
+#if SUPPORT_ARCH_arm64_32
 template <>
-const char* Parser<ppc>::fileKind(const uint8_t* fileContent)
+bool Parser<arm64_32>::validFile(const uint8_t* fileContent, bool subtypeMustMatch, cpu_subtype_t subtype)
 {
 	const macho_header<P>* header = (const macho_header<P>*)fileContent;
 	if ( header->magic() != MH_MAGIC )
-		return NULL;
-	if ( header->cputype() != CPU_TYPE_POWERPC )
-		return NULL;
-	switch ( header->cpusubtype() ) {
-		case CPU_SUBTYPE_POWERPC_750:
-			return "ppc750";
-		case CPU_SUBTYPE_POWERPC_7400:
-			return "ppc7400";
-		case CPU_SUBTYPE_POWERPC_7450:
-			return "ppc7450";
-		case CPU_SUBTYPE_POWERPC_970:
-			return "ppc970";
-		case CPU_SUBTYPE_POWERPC_ALL:
-			return "ppc";
-	}
-	return "ppc???";
+		return false;
+	if ( header->cputype() != CPU_TYPE_ARM64_32 )
+		return false;
+	if ( header->filetype() != MH_OBJECT )
+		return false;
+	return true;
 }
+#endif
 
+#if SUPPORT_ARCH_riscv32
 template <>
-const char* Parser<ppc64>::fileKind(const uint8_t* fileContent)
+bool Parser<riscv32>::validFile(const uint8_t* fileContent, bool subtypeMustMatch, cpu_subtype_t subtype)
 {
 	const macho_header<P>* header = (const macho_header<P>*)fileContent;
 	if ( header->magic() != MH_MAGIC )
-		return NULL;
-	if ( header->cputype() != CPU_TYPE_POWERPC64 )
-		return NULL;
-	return "ppc64";
+		return false;
+	if ( header->cputype() != CPU_TYPE_RISCV32 )
+		return false;
+	if ( header->filetype() != MH_OBJECT )
+		return false;
+	return true;
 }
+#endif
 
 template <>
 const char* Parser<x86>::fileKind(const uint8_t* fileContent)
@@ -1492,7 +1497,12 @@ const char* Parser<x86_64>::fileKind(const uint8_t* fileContent)
 		return NULL;
 	if ( header->cputype() != CPU_TYPE_X86_64 )
 		return NULL;
-	return "x86_64";
+	for (const ArchInfo* t=archInfoArray; t->archName != NULL; ++t) {
+		if ( (t->cpuType == CPU_TYPE_X86_64) && ((cpu_subtype_t)header->cpusubtype() == t->cpuSubType) ) {
+			return t->archName;
+		}
+	}
+	return "x86_64??";
 }
 
 template <>
@@ -1521,7 +1531,7 @@ const char* Parser<arm64>::fileKind(const uint8_t* fileContent)
 	if ( header->cputype() != CPU_TYPE_ARM64 )
 		return NULL;
 	for (const ArchInfo* t=archInfoArray; t->archName != NULL; ++t) {
-		if ( (t->cpuType == CPU_TYPE_ARM) && ((cpu_subtype_t)header->cpusubtype() == t->cpuSubType) ) {
+		if ( (t->cpuType == CPU_TYPE_ARM64) && ((cpu_subtype_t)header->cpusubtype() == t->cpuSubType) ) {
 			return t->archName;
 		}
 	}
@@ -1529,6 +1539,31 @@ const char* Parser<arm64>::fileKind(const uint8_t* fileContent)
 }
 #endif
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+const char* Parser<arm64_32>::fileKind(const uint8_t* fileContent)
+{
+	const macho_header<P>* header = (const macho_header<P>*)fileContent;
+	if ( header->magic() != MH_MAGIC )
+		return NULL;
+	if ( header->cputype() != CPU_TYPE_ARM64_32 )
+		return NULL;
+	return "arm64_32";
+}
+#endif
+
+#if SUPPORT_ARCH_riscv32
+template <>
+const char* Parser<riscv32>::fileKind(const uint8_t* fileContent)
+{
+	const macho_header<P>* header = (const macho_header<P>*)fileContent;
+	if ( header->magic() != MH_MAGIC )
+		return NULL;
+	if ( header->cputype() != CPU_TYPE_RISCV32 )
+		return NULL;
+	return "riscv32";
+}
+#endif
 
 template <typename A>
 bool Parser<A>::hasObjC2Categories(const uint8_t* fileContent)
@@ -1667,6 +1702,12 @@ typename A::P::uint_t Parser<A>::LabelAndCFIBreakIterator::peek(Parser<A>& parse
 // Each call returns the next chunk address and size, and (if the break
 // was becuase of a label, the symbol). Returns false when no more chunks.
 //
+// Parsed symbols may reside in [startAddr, endAddr] range, while the allowed
+// range for CFI chunks is [startAddr, endAddr). This is because the end address
+// of one section might be a start address of the next one, so it's potentially
+// ambiguous for CFI starts. This is not a problem for symbols because they're
+// explicitlly assigned to a specific section through the `n_sect` field.
+//
 template <typename A>
 bool Parser<A>::LabelAndCFIBreakIterator::next(Parser<A>& parser, const Section<A>& sect, uint32_t sectNum, pint_t startAddr, pint_t endAddr, 
 												pint_t* addr, pint_t* size, const macho_nlist<P>** symbol)
@@ -1678,7 +1719,7 @@ bool Parser<A>::LabelAndCFIBreakIterator::next(Parser<A>& parser, const Section<
 		// advance symIndex until we get to the first label at or past the start of this section
 		while ( symIndex < sortedSymbolCount ) {
 			const macho_nlist<P>* sym = &parser.symbolFromIndex(sortedSymbolIndexes[symIndex]);
-			// if compile threw in "ltmp*" symbol at start of section and there is another real label at same location, ignore ltmp one
+			// if compiler threw in "ltmp*" symbol at start of section and there is another real label at same location, ignore ltmp one
 			if ( symIndex+1 < sortedSymbolCount ) {
 				const macho_nlist<P>* sym2 = &parser.symbolFromIndex(sortedSymbolIndexes[symIndex+1]);
 				if ( (sym->n_sect() == sym2->n_sect()) && (sym->n_value() == sym2->n_value()) ) {
@@ -1696,6 +1737,30 @@ bool Parser<A>::LabelAndCFIBreakIterator::next(Parser<A>& parser, const Section<
 			}
 			++symIndex;
 		}
+
+		// Find first cfiIndex that belongs to this section.
+		// Fast path - no CFIs in this section.
+		if ( cfiIndex < cfiStartsCount && cfiStartsArray[cfiStartsCount - 1] < startAddr ) {
+			cfiIndex = cfiStartsCount;
+		}
+		// Find first CFI start within the section.
+		while ( cfiIndex < cfiStartsCount ) {
+			pint_t nextCfiAddr = cfiStartsArray[cfiIndex];
+
+			// if next CFI addr is not in this section, then skip remaining
+			// and continue parsing only symbols
+			if ( nextCfiAddr >= endAddr ) {
+				cfiIndex = cfiStartsCount;
+				break;
+			}
+
+			if ( nextCfiAddr >= startAddr ) {
+				break;
+			}
+
+			++cfiIndex;
+		}
+
 		if ( symIndex < sortedSymbolCount ) {
 			const macho_nlist<P>& sym = parser.symbolFromIndex(sortedSymbolIndexes[symIndex]);
 			pint_t nextSymbolAddr = sym.n_value();
@@ -1767,8 +1832,17 @@ bool Parser<A>::LabelAndCFIBreakIterator::next(Parser<A>& parser, const Section<
 		pint_t nextSymbolAddr = sym.n_value();
 		pint_t nextCfiAddr = cfiStartsArray[cfiIndex];
 		if ( nextSymbolAddr <  nextCfiAddr ) {
-			if ( nextSymbolAddr >= endAddr )
+			// if next symbol is out of the section bounds, then done with iteration
+			if ( nextSymbolAddr > endAddr )
 				return false;
+
+			// if next symbol is not in this section, then skip remaining
+			// symbols and continue parsing only CFI addresses
+			if ( sym.n_sect() != sectNum ) {
+				symIndex = sortedSymbolCount;
+				break;
+			}
+
 			++symIndex;
 			if ( nextSymbolAddr < startAddr )
 				continue;
@@ -1778,8 +1852,13 @@ bool Parser<A>::LabelAndCFIBreakIterator::next(Parser<A>& parser, const Section<
 			return true;
 		}
 		else if ( nextCfiAddr < nextSymbolAddr ) { 
-			if ( nextCfiAddr >= endAddr )
-				return false;
+			// if next CFI addr is not in this section, then skip remaining
+			// and continue parsing only symbols
+			if ( nextCfiAddr >= endAddr ) {
+				cfiIndex = cfiStartsCount;
+				break;
+			}
+
 			++cfiIndex;
 			if ( nextCfiAddr < startAddr )
 				continue;
@@ -1789,8 +1868,13 @@ bool Parser<A>::LabelAndCFIBreakIterator::next(Parser<A>& parser, const Section<
 			return true;
 		}
 		else {
-			if ( nextCfiAddr >= endAddr )
-				return false;
+			// if next CFI addr is not in this section, then skip remaining
+			// and continue parsing only symbols
+			if ( nextCfiAddr >= endAddr ) {
+				cfiIndex = cfiStartsCount;
+				break;
+			}
+
 			++symIndex;
 			++cfiIndex;
 			if ( nextCfiAddr < startAddr )
@@ -1804,6 +1888,11 @@ bool Parser<A>::LabelAndCFIBreakIterator::next(Parser<A>& parser, const Section<
 	while ( symIndex < sortedSymbolCount ) {
 		const macho_nlist<P>& sym = parser.symbolFromIndex(sortedSymbolIndexes[symIndex]);
 		pint_t nextSymbolAddr = sym.n_value();
+
+		// if next symbol is out of the section bounds, then done with iteration
+		if ( nextSymbolAddr > endAddr )
+			return false;
+
 		// if next symbol found is not in this section, then done with iteration
 		if ( sym.n_sect() != sectNum ) 
 			return false;
@@ -1882,6 +1971,9 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 	// set treatBitcodeAsData
 	_treateBitcodeAsData = opts.treateBitcodeAsData;
 	_usingBitcode = opts.usingBitcode;
+	_forceHidden = opts.forceHidden;
+	_platformMismatchesAreWarning = opts.platformMismatchesAreWarning;
+	_avoidMisalignedPointers = opts.avoidMisalignedPointers;
 
 #if SUPPORT_ARCH_arm64e
 	_supportsAuthenticatedPointers = opts.supportsAuthenticatedPointers;
@@ -1899,12 +1991,12 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 		return _file;
 	
 	// make array of
-	uint32_t sortedSectionIndexes[_machOSectionsCount];
+	STACK_ALLOC_IF_SMALL(uint32_t, sortedSectionIndexes, _machOSectionsCount, 64);
 	this->makeSortedSectionsArray(sortedSectionIndexes);
 	
 	// make symbol table sorted by address
 	this->prescanSymbolTable();
-	uint32_t sortedSymbolIndexes[_symbolsInSections];
+	STACK_ALLOC_IF_SMALL(uint32_t, sortedSymbolIndexes, _symbolsInSections, 1024);
 	this->makeSortedSymbolsArray(sortedSymbolIndexes, sortedSectionIndexes);
 		
 	// allocate Section<A> object for each mach-o section
@@ -1921,16 +2013,16 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 
 	// create lists of address that already have compact unwind and thus don't need the dwarf parsed
 	unsigned cuLsdaCount = 0;
-	STACK_ALLOC_IF_SMALL(pint_t, cuStarts, countOfCUs, 1024);
+	ld::Set<pint_t> cuStarts;
 	for (uint32_t i=0; i < countOfCUs; ++i) {
-		if ( CUSection<A>::encodingMeansUseDwarf(cuInfoArray[i].compactUnwindInfo) )
-			cuStarts[i] = -1;
-		else
-			cuStarts[i] = cuInfoArray[i].functionStartAddress;
+		if ( !CUSection<A>::encodingMeansUseDwarf(cuInfoArray[i].compactUnwindInfo) )
+			cuStarts.insert(cuInfoArray[i].functionStartAddress);
 		if ( cuInfoArray[i].lsdaAddress != 0 )
 			++cuLsdaCount;
 	}
-	
+	// Have some compact unwind, so this is a new .o file, therefore anything without
+	// compact unwind must be something not expressable in compact unwind.
+	const bool canEncodeToDwarf = countOfCUs > 0;
 	
 	// if it exists, do special early parsing of __eh_frame section 
 	// stack allocate (if not too large) array of CFI_Atom_Info
@@ -1946,7 +2038,7 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 	STACK_ALLOC_IF_SMALL(uint8_t, ehBuffer, sectSize, 50*1024);
 	uint32_t cfiStartsCount = 0;
 	if ( countOfCFIs != 0 ) {
-		_EHFrameSection->cfiParse(*this, ehBuffer, cfiArray, countOfCFIs, cuStarts, countOfCUs);
+		_EHFrameSection->cfiParse(*this, ehBuffer, cfiArray, countOfCFIs, cuStarts, canEncodeToDwarf);
 		// count functions and lsdas
 		for(uint32_t i=0; i < countOfCFIs; ++i) {
 			if ( cfiArray[i].isCIE )
@@ -1964,7 +2056,7 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 	CFI_CU_InfoArrays cfis(cfiArray, countOfCFIs, cuInfoArray, countOfCUs);
 	
 	// create sorted array of function starts and lsda starts
-	pint_t cfiStartsArray[cfiStartsCount+cuLsdaCount];
+	STACK_ALLOC_IF_SMALL(pint_t, cfiStartsArray, cfiStartsCount+cuLsdaCount, 1024);
 	uint32_t countOfFDEs = 0;
 	uint32_t cfiStartsArrayCount = 0;
 	if ( countOfCFIs != 0 ) {
@@ -2125,12 +2217,20 @@ ld::relocatable::File* Parser<A>::parse(const ParserOptions& opts)
 	return _file;
 }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <> uint8_t Parser<ppc>::loadCommandSizeMask()		{ return 0x03; }
 template <> uint8_t Parser<ppc64>::loadCommandSizeMask()	{ return 0x07; }
+#endif // SUPPORT_ARCH_ppc
 template <> uint8_t Parser<x86>::loadCommandSizeMask()		{ return 0x03; }
 template <> uint8_t Parser<x86_64>::loadCommandSizeMask()	{ return 0x07; }
 template <> uint8_t Parser<arm>::loadCommandSizeMask()		{ return 0x03; }
 template <> uint8_t Parser<arm64>::loadCommandSizeMask()	{ return 0x07; }
+#if SUPPORT_ARCH_arm64_32
+template <> uint8_t Parser<arm64_32>::loadCommandSizeMask()	{ return 0x03; }
+#endif
+#if SUPPORT_ARCH_riscv32
+template <> uint8_t Parser<riscv32>::loadCommandSizeMask()  { return 0x03; }
+#endif
 
 template <typename A>
 bool Parser<A>::parseLoadCommands(const ld::VersionSet& cmdLinePlatforms, bool internalSDK)
@@ -2140,7 +2240,8 @@ bool Parser<A>::parseLoadCommands(const ld::VersionSet& cmdLinePlatforms, bool i
 	// set File attributes
 	_file->_canScatterAtoms = (header->flags() & MH_SUBSECTIONS_VIA_SYMBOLS);
 	_file->_cpuSubType = header->cpusubtype();
-	
+	_file->_cpuSubTypeFlags = header->cpusubtypeflags();
+
 	const macho_segment_command<P>*	segment = NULL;
 	const uint8_t* const endOfFile = _fileContent + _fileLength;
 	const uint32_t cmd_count = header->ncmds();
@@ -2253,7 +2354,26 @@ bool Parser<A>::parseLoadCommands(const ld::VersionSet& cmdLinePlatforms, bool i
 				if ( segment != NULL )
 					throw "more than one LC_SEGMENT found in object file";
 				segment = (macho_segment_command<P>*)cmd;
+				{
+					const macho_section<P>* sectionsStart = (macho_section<P>*)((char*)segment + sizeof(macho_segment_command<P>));
+					for (uint32_t si=0; si < segment->nsects(); ++si) {
+						const macho_section<P>* sect = &sectionsStart[si];
+						if ( (sect->addr() < segment->vmaddr()) || ((sect->addr()+sect->size()) > (segment->vmaddr()+segment->vmsize())) )
+							throwf("section %s/%s address out of range", sect->segname(), sect->sectname());
+						uint8_t sectionType = (sect->flags() & SECTION_TYPE);
+						if ( (sectionType == S_ZEROFILL)|| (sectionType == S_THREAD_LOCAL_ZEROFILL) ) {
+							if ( sect->offset() != 0 )
+								throwf("section %s/%s has type zero-fill but non-zero file offset", sect->segname(), sect->sectname());
+						}
+						else {
+							if ( (sect->offset() > fileLength()) || ((sect->offset()+sect->size()) > fileLength()) )
+								throwf("section %s/%s offset out of range", sect->segname(), sect->sectname());
+						}
+					}
+				}
 				break;
+			case 0:
+				throwf("unknown load command 0");
 			default:
 				// ignore unknown load commands
 				break;
@@ -2264,12 +2384,14 @@ bool Parser<A>::parseLoadCommands(const ld::VersionSet& cmdLinePlatforms, bool i
 	}
 
 	// Check platform cross-linking.
-	cmdLinePlatforms.checkObjectCrosslink(lcPlatforms, path(), internalSDK, _usingBitcode);
+	cmdLinePlatforms.checkObjectCrosslink(lcPlatforms, path(), internalSDK, _usingBitcode, _platformMismatchesAreWarning);
 
 	// validate just one segment
 	if ( segment == NULL ) 
 		throw "missing LC_SEGMENT";
-	if ( segment->filesize() > _fileLength )
+	if ( segment->fileoff() > _fileLength )
+		throw "LC_SEGMENT fileoff too large";
+	if ( (segment->fileoff()+segment->filesize()) > _fileLength )
 		throw "LC_SEGMENT filesize too large";
 
 	// record and validate sections
@@ -2282,11 +2404,11 @@ bool Parser<A>::parseLoadCommands(const ld::VersionSet& cmdLinePlatforms, bool i
 }
 
 template <typename A>
-ld::Platform Parser<A>::findPlatform(const macho_header<P>* header, uint64_t fileLength, uint32_t* minOsVers)
+void Parser<A>::findPlatforms(const macho_header<P>* header, uint64_t fileLength, ld::VersionSet& platformsFound)
 {
 	const uint32_t cmd_count = header->ncmds();
 	if ( cmd_count == 0 )
-		return ld::Platform::unknown;
+		return;
 	const uint8_t* const endOfFile = (uint8_t*)header + fileLength;
 	const macho_load_command<P>* const cmds = (macho_load_command<P>*)((char*)header + sizeof(macho_header<P>));
 	const macho_load_command<P>* const cmdsEnd = (macho_load_command<P>*)((char*)header + sizeof(macho_header<P>) + header->sizeofcmds());
@@ -2302,23 +2424,62 @@ ld::Platform Parser<A>::findPlatform(const macho_header<P>* header, uint64_t fil
 			throwf("load command #%d extends beyond the end of the file", i);
 		const macho_version_min_command<P>* versCmd = (macho_version_min_command<P>*)cmd;
 		const macho_build_version_command<P>* buildVersCmd = (macho_build_version_command<P>*)cmd;
+		ld::PlatformVersion pv(ld::Platform::unknown);
 		switch (cmd->cmd()) {
 			case LC_VERSION_MIN_MACOSX:
+				pv.platform   = ld::Platform::macOS;
+				pv.minVersion = versCmd->version();
+				pv.sdkVersion = versCmd->sdk();
+				platformsFound.insert(pv);
+				break;
 			case LC_VERSION_MIN_IPHONEOS:
+				pv.platform   = ld::Platform::iOS;
+				pv.minVersion = versCmd->version();
+				pv.sdkVersion = versCmd->sdk();
+				//  <rdar://problem/64626178> in -r mode, properly infer old binaries
+				if ( (header->cputype() == CPU_TYPE_I386) || (header->cputype() == CPU_TYPE_X86_64) )
+					pv.platform = ld::Platform::iOS_simulator;
+				platformsFound.insert(pv);
+				break;
 			case LC_VERSION_MIN_WATCHOS:
+				pv.platform   = ld::Platform::watchOS;
+				pv.minVersion = versCmd->version();
+				pv.sdkVersion = versCmd->sdk();
+				//  <rdar://problem/64626178> in -r mode, properly infer old binaries
+				if ( (header->cputype() == CPU_TYPE_I386) || (header->cputype() == CPU_TYPE_X86_64) )
+					pv.platform = ld::Platform::watchOS_simulator;
+				platformsFound.insert(pv);
+				break;
 			case LC_VERSION_MIN_TVOS:
-				*minOsVers = versCmd->version();
-				return ld::platformForLoadCommand(cmd->cmd(), (mach_header*)header);
+				pv.platform   = ld::Platform::tvOS;
+				pv.minVersion = versCmd->version();
+				pv.sdkVersion = versCmd->sdk();
+				//  <rdar://problem/64626178> in -r mode, properly infer old binaries
+				//  rdar://123842672 (strip -S fails on libclang_rt.tvossim.a: internal link edit command failed)
+				if ( (header->cputype() == CPU_TYPE_I386) || (header->cputype() == CPU_TYPE_X86_64) )
+					pv.platform = ld::Platform::tvOS_simulator;
+				platformsFound.insert(pv);
+				break;
 			case LC_BUILD_VERSION:
-				*minOsVers = buildVersCmd->minos();
-				return ld::platformFromBuildVersion(buildVersCmd->platform(), (mach_header*)header);
+				pv.platform   = (ld::Platform)buildVersCmd->platform();
+				pv.minVersion = buildVersCmd->minos();
+				pv.sdkVersion = buildVersCmd->sdk();
+				platformsFound.insert(pv);
+				break;
+			case LC_LINKER_OPTION:
+				if ( ((uint8_t*)cmdsEnd > endOfFile) && !platformsFound.empty() ) {
+					// we are only looking for platform load commands
+					// LC_LINKER_OPTION are the last load commands
+					// looks like we did not read enough of the file,
+					// quit now with the platform found rather than error
+					return;
+				}
+				break;
 		}
 		cmd = (const macho_load_command<P>*)(((char*)cmd)+cmd->cmdsize());
 		if ( cmd > cmdsEnd )
 			throwf("malformed mach-o file, load command #%d is outside size of load commands", i);
 	}
-	*minOsVers = 0;
-	return ld::Platform::unknown;
 }
 
 
@@ -2410,7 +2571,10 @@ void Parser<A>::appendAliasAtoms(uint8_t* p)
 			continue;
 
 		const char* symbolName = this->nameFromSymbol(sym);
-		const char* aliasOfName = &_strings[sym.n_value()];
+		uint32_t aliasStringPoolOffset = sym.n_value();
+		if ( aliasStringPoolOffset > _stringsSize )
+			throwf("indirect symbol name offset too large");
+		const char* aliasOfName = &_strings[aliasStringPoolOffset];
 		bool isHiddenVisibility = (sym.n_type() & N_PEXT);
 		AliasAtom* allocatedSpace = (AliasAtom*)p;
 		new (allocatedSpace) AliasAtom(symbolName, isHiddenVisibility, _file, aliasOfName);
@@ -2613,6 +2777,8 @@ void Parser<A>::makeSections()
 					_file->_dwarfDebugLineSect = sect;
 				else if ( strcmp(sect->sectname(), "__debug_str") == 0 )
 					_file->_dwarfDebugStringSect = sect;
+				else if ( strncmp(sect->sectname(), "__debug_str_offs", 16) == 0 )
+					_file->_dwarfDebugStringOffsSect = sect;
 				// linker does not propagate dwarf sections to output file
 				continue;
 			}
@@ -2648,14 +2814,17 @@ void Parser<A>::makeSections()
 		// objc image info section is really attributes and not content
 		if ( ((strcmp(sect->sectname(), "__image_info") == 0) && (strcmp(sect->segname(), "__OBJC") == 0))
 			|| ((strncmp(sect->sectname(), "__objc_imageinfo", 16) == 0) && (strcmp(sect->segname(), "__DATA") == 0)) ) {
-			//	struct objc_image_info  {
-			//		uint32_t	version;	// initially 0
-			//		uint32_t	flags;
-			//	};
-			// #define OBJC_IMAGE_SUPPORTS_GC   2
-			// #define OBJC_IMAGE_GC_ONLY       4
-			// #define OBJC_IMAGE_IS_SIMULATED  32
-			// #define OBJC_IMAGE_HAS_CATEGORY_CLASS_PROPERTIES  64
+			// struct objc_image_info  {
+			//     uint32_t	version;	// initially 0
+			//     uint32_t	flags;
+			// };
+			//
+			// #define OBJC_IMAGE_SUPPORTS_GC					(1<<1)
+			// #define OBJC_IMAGE_REQUIRES_GC					(1<<2)
+			// #define OBJC_IMAGE_OPTIMIZED_BY_DYLD				(1<<3)
+			// #define OBJC_IMAGE_SIGNED_CLASS_RO			    (1<<4)
+			// #define OBJC_IMAGE_IS_SIMULATED					(1<<5)
+			// #define OBJC_IMAGE_HAS_CATEGORY_CLASS_PROPERTIES	(1<<6)
 			//
 			const uint32_t* contents = (uint32_t*)(_file->fileContent()+sect->offset());
 			if ( (sect->size() >= 8) && (contents[0] == 0) ) {
@@ -2663,6 +2832,7 @@ void Parser<A>::makeSections()
 				_file->_hasObjC = true;
 				_file->_swiftVersion = ((flags >> 8) & 0xFF);
 				_file->_swiftLanguageVersion = ((flags >> 16) & 0xFFFF);
+				_file->_objcHasSignedClassROs = (flags & 16);
                 _file->_objcHasCategoryClassPropertiesField = (flags & 64);
 				if ( sect->size() > 8 ) {
 					warning("section %s/%s has unexpectedly large size %llu in %s", 
@@ -2675,89 +2845,126 @@ void Parser<A>::makeSections()
 			continue;
 		}
 		machOSects[count].sect = sect;
-		switch ( sect->flags() & SECTION_TYPE ) {
-			case S_SYMBOL_STUBS:
-				_stubSections.push_back(std::make_pair(i+1, sect));
-			case S_LAZY_SYMBOL_POINTERS:
-				break;
-			case S_4BYTE_LITERALS:
-				totalSectionsSize += sizeof(Literal4Section<A>);
-				machOSects[count++].type = sectionTypeLiteral4;
-				break;
-			case S_8BYTE_LITERALS:
-				totalSectionsSize += sizeof(Literal8Section<A>);
-				machOSects[count++].type = sectionTypeLiteral8;
-				break;
-			case S_16BYTE_LITERALS:
-				totalSectionsSize += sizeof(Literal16Section<A>);
-				machOSects[count++].type = sectionTypeLiteral16;
-				break;
-			case S_NON_LAZY_SYMBOL_POINTERS:
-				totalSectionsSize += sizeof(NonLazyPointerSection<A>);
-				machOSects[count++].type = sectionTypeNonLazy;
-				break;
-			case S_THREAD_LOCAL_VARIABLE_POINTERS:
-				totalSectionsSize += sizeof(TLVPointerSection<A>);
-				machOSects[count++].type = sectionTypeTLVPointers;
-				break;
-			case S_LITERAL_POINTERS:
-				if ( (strcmp(sect->segname(), "__OBJC") == 0) && (strcmp(sect->sectname(), "__cls_refs") == 0) ) {
-					totalSectionsSize += sizeof(Objc1ClassReferences<A>);
-					machOSects[count++].type = sectionTypeObjC1ClassRefs;
-				}
-				else {
-					totalSectionsSize += sizeof(PointerToCStringSection<A>);
-					machOSects[count++].type = sectionTypeCStringPointer;
-				}
-				break;
-			case S_CSTRING_LITERALS:
-				totalSectionsSize += sizeof(CStringSection<A>);
-				machOSects[count++].type = sectionTypeCString;
-				break;
-			case S_MOD_INIT_FUNC_POINTERS:
-			case S_MOD_TERM_FUNC_POINTERS:
-			case S_THREAD_LOCAL_INIT_FUNCTION_POINTERS:
-			case S_INTERPOSING:
-			case S_ZEROFILL:
-			case S_REGULAR:
-			case S_COALESCED:
-			case S_THREAD_LOCAL_REGULAR:
-			case S_THREAD_LOCAL_ZEROFILL:
-				if ( (strcmp(sect->segname(), "__TEXT") == 0) && (strcmp(sect->sectname(), "__eh_frame") == 0) ) {
-					totalSectionsSize += sizeof(CFISection<A>);
-					machOSects[count++].type = sectionTypeCFI;
-				}
-				else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strcmp(sect->sectname(), "__cfstring") == 0) ) {
-					totalSectionsSize += sizeof(CFStringSection<A>);
-					machOSects[count++].type = sectionTypeCFString;
-				}
-				else if ( (strcmp(sect->segname(), "__TEXT") == 0) && (strcmp(sect->sectname(), "__ustring") == 0) ) {
-					totalSectionsSize += sizeof(UTF16StringSection<A>);
-					machOSects[count++].type = sectionTypeUTF16Strings;
-				}
-				else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strncmp(sect->sectname(), "__objc_classrefs", 16) == 0) ) {
-					totalSectionsSize += sizeof(ObjC2ClassRefsSection<A>);
-					machOSects[count++].type = sectionTypeObjC2ClassRefs;
-				}
-				else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strcmp(sect->sectname(), "__objc_catlist") == 0) ) {
-					totalSectionsSize += sizeof(ObjC2CategoryListSection<A>);
-					machOSects[count++].type = typeObjC2CategoryList;
-				}
-				else if ( _AppleObjc && (strcmp(sect->segname(), "__OBJC") == 0) && (strcmp(sect->sectname(), "__class") == 0) ) {
-					totalSectionsSize += sizeof(ObjC1ClassSection<A>);
-					machOSects[count++].type = sectionTypeObjC1Classes;
-				}
-				else {
-					totalSectionsSize += sizeof(SymboledSection<A>);
-					machOSects[count++].type = sectionTypeSymboled;
-				}
-				break;
-			case S_THREAD_LOCAL_VARIABLES:
-				totalSectionsSize += sizeof(TLVDefsSection<A>);
-				machOSects[count++].type = sectionTypeTLVDefs;
-				break;
-			default:
-				throwf("unknown section type %d", sect->flags() & SECTION_TYPE);
+		uint8_t machoSectType = sect->flags() & SECTION_TYPE;
+		bool isText = (strcmp(sect->segname(), "__TEXT") == 0) && (strcmp(sect->sectname(), "__text") == 0);
+		if ( isText ) {
+			if ( machoSectType != S_REGULAR )
+				throw "__TEXT/__text has wrong section type";
+			totalSectionsSize += sizeof(SymboledSection<A>);
+			machOSects[count++].type = sectionTypeSymboled;
+		}
+		else {
+			switch ( machoSectType ) {
+				case S_SYMBOL_STUBS:
+					if ( _stubsSectionNum == 0 ) {
+						_stubsSectionNum = i+1;
+						_stubsMachOSection = sect;
+					}
+					else
+						assert(1 && "multiple S_SYMBOL_STUBS sections");
+					break;
+				case S_LAZY_SYMBOL_POINTERS:
+					break;
+				case S_4BYTE_LITERALS:
+					totalSectionsSize += sizeof(Literal4Section<A>);
+					machOSects[count++].type = sectionTypeLiteral4;
+					break;
+				case S_8BYTE_LITERALS:
+					totalSectionsSize += sizeof(Literal8Section<A>);
+					machOSects[count++].type = sectionTypeLiteral8;
+					break;
+				case S_16BYTE_LITERALS:
+					totalSectionsSize += sizeof(Literal16Section<A>);
+					machOSects[count++].type = sectionTypeLiteral16;
+					break;
+				case S_NON_LAZY_SYMBOL_POINTERS:
+					totalSectionsSize += sizeof(NonLazyPointerSection<A>);
+					machOSects[count++].type = sectionTypeNonLazy;
+					break;
+				case S_THREAD_LOCAL_VARIABLE_POINTERS:
+					totalSectionsSize += sizeof(TLVPointerSection<A>);
+					machOSects[count++].type = sectionTypeTLVPointers;
+					break;
+				case S_LITERAL_POINTERS:
+					if ( (strcmp(sect->segname(), "__OBJC") == 0) && (strcmp(sect->sectname(), "__cls_refs") == 0) ) {
+						totalSectionsSize += sizeof(Objc1ClassReferences<A>);
+						machOSects[count++].type = sectionTypeObjC1ClassRefs;
+					}
+					else {
+						totalSectionsSize += sizeof(PointerToCStringSection<A>);
+						machOSects[count++].type = sectionTypeCStringPointer;
+					}
+					break;
+				case S_CSTRING_LITERALS:
+					totalSectionsSize += sizeof(CStringSection<A>);
+					machOSects[count++].type = sectionTypeCString;
+					break;
+				case S_MOD_INIT_FUNC_POINTERS:
+				case S_MOD_TERM_FUNC_POINTERS:
+				case S_THREAD_LOCAL_INIT_FUNCTION_POINTERS:
+				case S_INTERPOSING:
+				case S_ZEROFILL:
+				case S_REGULAR:
+				case S_COALESCED:
+				case S_THREAD_LOCAL_REGULAR:
+				case S_THREAD_LOCAL_ZEROFILL:
+					if ( (strcmp(sect->segname(), "__TEXT") == 0) && (strcmp(sect->sectname(), "__eh_frame") == 0) ) {
+						totalSectionsSize += sizeof(CFISection<A>);
+						machOSects[count++].type = sectionTypeCFI;
+					}
+					else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strcmp(sect->sectname(), "__cfstring") == 0) ) {
+						totalSectionsSize += sizeof(CFStringSection<A>);
+						machOSects[count++].type = sectionTypeCFString;
+					}
+					else if ( (strcmp(sect->segname(), "__TEXT") == 0) && (strcmp(sect->sectname(), "__ustring") == 0) ) {
+						totalSectionsSize += sizeof(UTF16StringSection<A>);
+						machOSects[count++].type = sectionTypeUTF16Strings;
+					}
+					else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strncmp(sect->sectname(), "__objc_classrefs", 16) == 0) ) {
+						totalSectionsSize += sizeof(ObjC2ClassRefsSection<A>);
+						machOSects[count++].type = sectionTypeObjC2ClassRefs;
+					}
+					else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strcmp(sect->sectname(), "__objc_catlist") == 0) ) {
+						totalSectionsSize += sizeof(ObjC2ClassOrCategoryListSection<A>);
+						machOSects[count++].type = typeObjC2List;
+					}
+					else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strncmp(sect->sectname(), "__objc_nlcatlist", 16) == 0) ) {
+						totalSectionsSize += sizeof(ObjC2ClassOrCategoryListSection<A>);
+						machOSects[count++].type = typeObjC2List;
+					}
+					else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strncmp(sect->sectname(), "__objc_classlist", 16) == 0) ) {
+						totalSectionsSize += sizeof(ObjC2ClassOrCategoryListSection<A>);
+						machOSects[count++].type = typeObjC2List;
+					}
+					else if ( (strcmp(sect->segname(), "__DATA") == 0) && (strncmp(sect->sectname(), "__objc_nlclslist", 16) == 0) ) {
+						totalSectionsSize += sizeof(ObjC2ClassOrCategoryListSection<A>);
+						machOSects[count++].type = typeObjC2List;
+					}
+					else if ( _AppleObjc && (strcmp(sect->segname(), "__OBJC") == 0) && (strcmp(sect->sectname(), "__class") == 0) ) {
+						totalSectionsSize += sizeof(ObjC1ClassSection<A>);
+						machOSects[count++].type = sectionTypeObjC1Classes;
+					}
+	#if 0
+					// Re-enable this once the compiler is ready to not emit __mod_term_func sections.
+					else if ( strcmp(sect->segname(), "__DATA") == 0 && strncmp(sect->sectname(), "__mod_term_func", 15) == 0 ) {
+						if ( _file->_cpuSubType == CPU_SUBTYPE_ARM64E ) {
+							// Make this a hard error when the compiler is ready for it.
+							warning("unexpected __mod_term_func section in arm64e file: %s", _file->leafName());
+						}
+					}
+	#endif
+					else {
+						totalSectionsSize += sizeof(SymboledSection<A>);
+						machOSects[count++].type = sectionTypeSymboled;
+					}
+					break;
+				case S_THREAD_LOCAL_VARIABLES:
+					totalSectionsSize += sizeof(TLVDefsSection<A>);
+					machOSects[count++].type = sectionTypeTLVDefs;
+					break;
+				default:
+					throwf("unknown section type %d", sect->flags() & SECTION_TYPE);
+			}
 		}
 	}
 
@@ -2851,9 +3058,9 @@ void Parser<A>::makeSections()
 				*objects++ = new (space) ObjC2ClassRefsSection<A>(*this, *_file, machOSects[i].sect);
 				space += sizeof(ObjC2ClassRefsSection<A>);
 				break;
-			case typeObjC2CategoryList:
-				*objects++ = new (space) ObjC2CategoryListSection<A>(*this, *_file, machOSects[i].sect);
-				space += sizeof(ObjC2CategoryListSection<A>);
+			case typeObjC2List:
+				*objects++ = new (space) ObjC2ClassOrCategoryListSection<A>(*this, *_file, machOSects[i].sect);
+				space += sizeof(ObjC2ClassOrCategoryListSection<A>);
 				break;
 			case sectionTypeObjC1Classes: 
 				*objects++ = new (space) ObjC1ClassSection<A>(*this, *_file, machOSects[i].sect);
@@ -2911,7 +3118,15 @@ Section<A>* Parser<A>::sectionForAddress(typename A::P::uint_t addr)
 			}
 		}
 	}
-	
+
+	// may be at end of a section
+	for (uint32_t i=0; i < _file->_sectionsArrayCount; ++i ) {
+		if ( const macho_section<typename A::P>* sect = _file->_sectionsArray[i]->machoSection() ) {
+			if ( (sect->addr() <= addr) && (addr <= (sect->addr()+sect->size())) ) {
+				return _file->_sectionsArray[i];
+			}
+		}
+	}
 	throwf("sectionForAddress(0x%llX) address not in any section", (uint64_t)addr);
 }
 
@@ -2939,7 +3154,7 @@ Atom<A>* Parser<A>::findAtomByAddress(pint_t addr)
 template <typename A>
 Atom<A>* Parser<A>::findAtomByAddressOrNullIfStub(pint_t addr)
 {
-	if ( stubSectionForAddress(addr) != NULL )
+	if ( hasStubsSection() && (_stubsMachOSection->addr() <= addr) && (addr < (_stubsMachOSection->addr()+_stubsMachOSection->size())) ) 
 		return NULL;
 	return findAtomByAddress(addr);
 }
@@ -2947,9 +3162,9 @@ Atom<A>* Parser<A>::findAtomByAddressOrNullIfStub(pint_t addr)
 template <typename A>
 Atom<A>* Parser<A>::findAtomByAddressOrLocalTargetOfStub(pint_t addr, uint32_t* offsetInAtom)
 {
-	if ( const macho_section<P>* stubSect = stubSectionForAddress(addr) ) {
+	if ( hasStubsSection() && (_stubsMachOSection->addr() <= addr) && (addr < (_stubsMachOSection->addr()+_stubsMachOSection->size())) ) {
 		// target is a stub, remove indirection
-		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, stubSect);
+		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, _stubsMachOSection);
 		assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
 		const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
 		// can't be to external weak symbol
@@ -2978,9 +3193,9 @@ Atom<A>* Parser<A>::findAtomByName(const char* name)
 template <typename A>
 void Parser<A>::findTargetFromAddress(pint_t addr, TargetDesc& target)
 {
-	if ( const macho_section<P>* stubSect = stubSectionForAddress(addr) ) {
+	if ( hasStubsSection() && (_stubsMachOSection->addr() <= addr) && (addr < (_stubsMachOSection->addr()+_stubsMachOSection->size())) ) {
 		// target is a stub, remove indirection
-		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, stubSect);
+		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, _stubsMachOSection);
 		assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
 		const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
 		target.atom = NULL;
@@ -3020,9 +3235,9 @@ void Parser<A>::findTargetFromAddressAndSectionNum(pint_t addr, unsigned int sec
 		throwf("R_ABS reloc but no absolute symbol at target address");
 	}
 
-	if ( const macho_section<P>* stubSect = stubSectionForNum(sectNum) ) {
+	if ( hasStubsSection() && (stubsSectionNum() == sectNum) ) {
 		// target is a stub, remove indirection
-		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, stubSect);
+		uint32_t symbolIndex = this->symbolIndexFromIndirectSectionAddress(addr, _stubsMachOSection);
 		assert(symbolIndex != INDIRECT_SYMBOL_LOCAL);
 		const macho_nlist<P>& sym = this->symbolFromIndex(symbolIndex);
 		// use direct reference when stub is to a static function
@@ -3193,9 +3408,11 @@ void Parser<A>::addFixups(const SourceLocation& src, ld::Fixup::Kind setKind, co
 				firstKind = ld::Fixup::kindStoreTargetAddressARM64TLVPLoadPageOff12;
 				break;
 #endif
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 			case ld::Fixup::kindStorePPCBranch24:
 				firstKind = ld::Fixup::kindStoreTargetAddressPPCBranch24;
 				break;
+#endif // SUPPORT_ARCH_ppc
 #if SUPPORT_ARCH_arm64e
 			case ld::Fixup::kindStoreLittleEndianAuth64:
 				firstKind = ld::Fixup::kindStoreTargetAddressLittleEndianAuth64;
@@ -3411,6 +3628,8 @@ const macho_nlist<typename A::P>& Parser<A>::symbolFromIndex(uint32_t index)
 {
 	if ( index > _symbolCount )
 		throw "symbol index out of range";
+	if ( _symbols == NULL )
+		throw "no symbol table";
 	return _symbols[index];
 }
 
@@ -3462,6 +3681,8 @@ ld::Atom::Scope Parser<A>::scopeFromSymbol(const macho_nlist<P>& sym)
 	else if ( (sym.n_type() & N_PEXT) != 0 )
 		return ld::Atom::scopeLinkageUnit;
 	else if ( this->nameFromSymbol(sym)[0] == 'l' ) // since all 'l' symbols will be remove, don't make them global
+		return ld::Atom::scopeLinkageUnit;
+	else if ( _forceHidden )
 		return ld::Atom::scopeLinkageUnit;
 	else
 		return ld::Atom::scopeGlobal;
@@ -3573,8 +3794,10 @@ read_uleb128 (const uint8_t ** offset, const uint8_t * end)
 
     if (bit >= 64 || b << bit >> bit != b)
       result = (uint64_t) -1;
-    else
-      result |= b << bit, bit += 7;
+    else {
+      result |= b << bit;
+      bit += 7;
+	}
   } while (*(*offset)++ >= 0x80);
   return result;
 }
@@ -3621,8 +3844,11 @@ bool Parser<A>::skip_form(const uint8_t ** offset, const uint8_t * end, uint64_t
       break;
 
     case DW_FORM_string:
-      while (*offset != end && **offset)
-	++*offset;
+      if ( *offset == end )
+        return false;
+      // rdar://124698722 (off-by-one error when decoding DW_FORM_string)
+      *offset += strnlen((char*)*offset, (end-(*offset)-1)) + 1;
+      return true;
     case DW_FORM_data1:
     case DW_FORM_flag:
     case DW_FORM_ref1:
@@ -3645,13 +3871,35 @@ bool Parser<A>::skip_form(const uint8_t ** offset, const uint8_t * end, uint64_t
       skip_leb128 (offset, end);
       return true;
 
+    case DW_FORM_addrx:
+    case DW_FORM_strx:
+	case DW_FORM_rnglistx:
+	  sz = read_uleb128 (offset, end);
+	  return true;
+	case DW_FORM_addrx1:
+	case DW_FORM_strx1:
+      sz = 1;
+	  break;
+	case DW_FORM_addrx2:
+	case DW_FORM_strx2:
+	  sz = 2;
+	  break;
+	case DW_FORM_addrx3:
+	case DW_FORM_strx3:
+	  sz = 3;
+	  break;
+	case DW_FORM_addrx4:
+	case DW_FORM_strx4:
+	  sz = 4;
+	  break;
+
     case DW_FORM_strp:
     case DW_FORM_ref_addr:
       sz = 4;
       break;
 
 	case DW_FORM_sec_offset:
-	  sz = sizeof(typename A::P::uint_t);
+	  sz = dwarf64 ? 8 : 4;
       break;
 	
 	case DW_FORM_exprloc:
@@ -3675,9 +3923,51 @@ bool Parser<A>::skip_form(const uint8_t ** offset, const uint8_t * end, uint64_t
   return true;
 }
 
+template <typename A>
+const char* Parser<A>::getStrxString(uint64_t idx, bool dwarf64) {
+	if (!_file->_dwarfDebugStringOffsSect)
+		return NULL;
+	const char *dwarfStringOffsets = (char*)_file->fileContent() + _file->_dwarfDebugStringOffsSect->offset();
+
+	/* the debug_str_offsets section has an independent 64 or 32 bit header */
+	uint64_t sz = A::P::E::get32(*(uint32_t*)dwarfStringOffsets);
+	dwarfStringOffsets += 4;
+	if (sz == 0xffffffff)
+		sz = A::P::E::get64(*(uint64_t*)dwarfStringOffsets), dwarfStringOffsets += 8;
+	else if (sz > 0xffffff00) {
+		warning("Unknown DWARF format in __debug_str_offs %s", this->_path);
+		return NULL;
+	}
+	if ( sz >= _file->_dwarfDebugStringOffsSect->size() ) {
+		warning("Inconsistent size of __debug_str_offs in %s", this->_path);
+		return NULL;
+	}
+
+	uint16_t version = A::P::E::get16(*(uint16_t*)dwarfStringOffsets);
+	if (version != 5)
+		return NULL;
+	/* version + padding */
+	dwarfStringOffsets += 4;
+
+	uint64_t offset = idx * (dwarf64 ? 8 : 4);
+	if ( offset >= _file->_dwarfDebugStringOffsSect->size() ) {
+		warning("dwarf DW_FORM_strx (index=%llu) is too big in %s", idx, this->_path);
+		return NULL;
+	}
+	if (dwarf64)
+		offset = E::get64(*(uint64_t*)&dwarfStringOffsets[offset]);
+	else
+		offset = E::get32(*(uint32_t*)&dwarfStringOffsets[offset]);
+	const char *dwarfStrings = (char*)_file->fileContent() + _file->_dwarfDebugStringSect->offset();
+	if ( offset >= _file->_dwarfDebugStringSect->size() ) {
+		warning("dwarf DW_FORM_strx (offset=0x%08llX) is too big in %s", offset, this->_path);
+		return NULL;
+	}
+	return &dwarfStrings[offset];
+}
 
 template <typename A>
-const char* Parser<A>::getDwarfString(uint64_t form, const uint8_t*& di)
+const char* Parser<A>::getDwarfString(uint64_t form, const uint8_t*& di, bool dwarf64)
 {
 	uint32_t offset;
 	const char* dwarfStrings;
@@ -3686,6 +3976,21 @@ const char* Parser<A>::getDwarfString(uint64_t form, const uint8_t*& di)
 		case DW_FORM_string:
 			result = (const char*)di;
 			di += strlen(result) + 1;
+			break;
+		case DW_FORM_strx1:
+			offset = *(const char*)di;
+			di += 1;
+			result = getStrxString(offset, dwarf64);
+			break;
+		case DW_FORM_strx2:
+			offset = E::get16(*((uint32_t*)di));
+			di += 2;
+			result = getStrxString(offset, dwarf64);
+			break;
+		case DW_FORM_strx4:
+			offset = E::get32(*((uint32_t*)di));
+			di += 4;
+			result = getStrxString(offset, dwarf64);
 			break;
 		case DW_FORM_strp:
 			offset = E::get32(*((uint32_t*)di));
@@ -3803,7 +4108,7 @@ void Parser<A>::parseDebugInfo()
 				uint32_t curAtomOffset = 0;
 				uint32_t curAtomAddress = 0;
 				uint32_t curAtomSize = 0;
-				std::map<uint32_t,const char*>	dwarfIndexToFile;
+				ld::Map<uint32_t,const char*>	dwarfIndexToFile;
 				if ( lines != NULL ) {
 					while ( line_next(lines, &result, line_stop_pc) ) {
 						//fprintf(stderr, "curAtom=%p, result.pc=0x%llX, result.line=%llu, result.end_of_sequence=%d,"
@@ -3864,7 +4169,7 @@ void Parser<A>::parseDebugInfo()
 							}
 						}
 						const char* filename;
-						std::map<uint32_t,const char*>::iterator pos = dwarfIndexToFile.find(result.file);
+						auto pos = dwarfIndexToFile.find(result.file);
 						if ( pos == dwarfIndexToFile.end() ) {
 							filename = line_file(lines, result.file);
 							dwarfIndexToFile[result.file] = filename;
@@ -3921,7 +4226,7 @@ void Parser<A>::parseDebugInfo()
 template <typename A>
 void Parser<A>::parseStabs()
 {
-	typedef std::unordered_map<const char*, Atom<A>*, ld::CStringHash, ld::CStringEquals> CStringToAtom;
+	using CStringToAtom = ld::CStringMap<Atom<A>*>;
 	CStringToAtom atomMap;
 
 	{
@@ -3958,6 +4263,7 @@ void Parser<A>::parseStabs()
 							// beginning of function block
 							state = inBeginEnd;
 							// fall into case to lookup atom by addresss
+							[[clang::fallthrough]];
 						case N_LCSYM:
 						case N_STSYM:
 							currentAtomAddress = sym.n_value();
@@ -4058,6 +4364,7 @@ void Parser<A>::parseStabs()
 							break;
 						default:
 							warning("unknown stabs type 0x%X in %s", type, _path);
+							useStab = false;
 					}
 					break;
 				case inBeginEnd:
@@ -4086,6 +4393,7 @@ void Parser<A>::parseStabs()
 						case N_SLINE:
 							// adjust value to be offset in atom
 							stab.value -= currentAtomAddress;
+							[[clang::fallthrough]];
 						default:
 							stab.string = symString;
 							break;
@@ -4216,19 +4524,39 @@ bool Parser<A>::read_comp_unit(const char ** name, const char ** comp_dir,
             /* Unknown dwarf format.  */
             return false;
 
-        /* Verify claimed size.  */
-        if (sz + (di - debug_info) > _file->_dwarfDebugInfoSect->size() || sz <= (dwarf64 ? 23 : 11))
-            return false;
-
         next_cu = di + sz;
 
         vers = A::P::E::get16(*(uint16_t*)di);
-        if (vers < 2 || vers > 4)
+        if (vers < 2 || vers > 5)
         /* DWARF version wrong for this code.
            Chances are we could continue anyway, but we don't know for sure.  */
             return false;
+
+		/* Verify claimed size.  */
+		uint64_t min_length, total_size;
+		if (vers < 5) {
+			total_size = sz + (di - debug_info);
+			min_length = dwarf64 ? 23 : 11;
+		} else {
+			total_size = sz + (dwarf64 ? 12 : 4);
+			min_length = dwarf64 ? 32 : 20;
+		}
+
+		/* Version field. */
         di += 2;
 
+        if (total_size > _file->_dwarfDebugInfoSect->size() || sz <= (min_length))
+            return false;
+		
+		if (vers == 5) {
+			/* Verify unit type */
+			char unit_type = (*(char *)di);
+			if (unit_type != DW_UT_compile)
+				continue;
+			di += 1;
+			/* Read address size */
+			address_size = *di++;
+		}
         /* Find the debug_abbrev section.  */
         abbrev_base = dwarf64 ? A::P::E::get64(*(uint64_t*)di) : A::P::E::get32(*(uint32_t*)di);
         di += dwarf64 ? 8 : 4;
@@ -4238,10 +4566,11 @@ bool Parser<A>::read_comp_unit(const char ** name, const char ** comp_dir,
         da = debug_abbrev + abbrev_base;
         enda = debug_abbrev + _file->_dwarfDebugAbbrevSect->size();
 
-        address_size = *di++;
+		if (vers < 5)
+			address_size = *di++;
 
         /* Find the abbrev number we're looking for.  */
-        end = di + sz;
+		end = di + sz;
         abbrev = read_uleb128 (&di, end);
         if (abbrev == (uint64_t) -1)
             return false;
@@ -4283,7 +4612,7 @@ bool Parser<A>::read_comp_unit(const char ** name, const char ** comp_dir,
             uint64_t attr = read_uleb128 (&da, enda);
             uint64_t form = read_uleb128 (&da, enda);
 
-            if (attr == (uint64_t) -1)
+			if (attr == (uint64_t) -1)
                 return false;
             else if (attr == 0)
                 return true;
@@ -4292,7 +4621,7 @@ bool Parser<A>::read_comp_unit(const char ** name, const char ** comp_dir,
 
             switch (attr) {
                 case DW_AT_name:
-                    *name = getDwarfString(form, di);
+                    *name = getDwarfString(form, di, dwarf64);
                     /* Swift object files may contain two CUs: One
                        describes the Swift code, one is created by the
                        clang importer. Skip over the CU created by the
@@ -4301,13 +4630,13 @@ bool Parser<A>::read_comp_unit(const char ** name, const char ** comp_dir,
                         skip_to_next_cu = true;
                     break;
                 case DW_AT_comp_dir:
-                    *comp_dir = getDwarfString(form, di);
+                    *comp_dir = getDwarfString(form, di, dwarf64);
                     break;
                 case DW_AT_stmt_list:
                     *stmt_list = getDwarfOffset(form, di, dwarf64);
                     break;
                 default:
-                    if (! skip_form (&di, end, form, address_size, dwarf64))
+					if (! skip_form (&di, end, form, address_size, dwarf64))
                         return false;
             }
         }
@@ -4446,7 +4775,7 @@ ld::Section::Type Section<A>::sectionType(const macho_section<typename A::P>* se
 		case S_MOD_TERM_FUNC_POINTERS:
 			return ld::Section::typeTerminatorPointers;
 		case S_INTERPOSING:
-			return ld::Section::typeUnclassified;
+			return ld::Section::typeInterposing;
 		case S_16BYTE_LITERALS:
 			return ld::Section::typeLiteral16;
 		case S_REGULAR:
@@ -4475,7 +4804,13 @@ ld::Section::Type Section<A>::sectionType(const macho_section<typename A::P>* se
 					return ld::Section::typeDyldInfo;
 				else if ( strncmp(sect->sectname(), "__objc_classrefs", 16) == 0 )
 					return ld::Section::typeObjCClassRefs;
+				else if ( strncmp(sect->sectname(), "__objc_classlist", 16) == 0 )
+					return ld::Section::typeObjC2ClassList;
+				else if ( strncmp(sect->sectname(), "__objc_nlclslist", 16) == 0 )
+					return ld::Section::typeObjC2ClassList;
 				else if ( strcmp(sect->sectname(), "__objc_catlist") == 0 )
+					return ld::Section::typeObjC2CategoryList;
+				else if ( strncmp(sect->sectname(), "__objc_nlcatlist", 16) == 0 )
 					return ld::Section::typeObjC2CategoryList;
 			}
 			else if ( strcmp(sect->segname(), "__OBJC") == 0 ) {
@@ -4549,11 +4884,13 @@ uint32_t Section<A>::sectionNum(class Parser<A>& parser) const
 		return 1 + (this->_machOSection - parser.firstMachOSection());
 }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 // libunwind does not support ppc64
 template <> uint32_t CFISection<ppc64>::cfiCount(Parser<ppc64>& parser) {
 	return 0;
 }
 
+#endif // SUPPORT_ARCH_ppc
 // arm does not have zero cost exceptions
 template <> 
 uint32_t CFISection<arm>::cfiCount(Parser<arm>& parser) 
@@ -4582,6 +4919,21 @@ void CFISection<A>::warnFunc(void* ref, uint64_t funcAddr, const char* msg)
 	Parser<A>* parser = (Parser<A>*)ref;
 	if ( ! parser->warnUnwindConversionProblems() ) 
 		return;
+	// ld64-port start: OSXCross sets OSXCROSS_GCC_LIBSTDCXX when clang links
+	// the libstdc++ of GCC. The prologues of GCC's libstdc++ and runtime
+	// often do not fit compact unwind; those functions keep their DWARF
+	// unwind info, so the warning is noise.
+	if ( getenv("OSXCROSS_GCC_LIBSTDCXX") ) {
+		static const char* const gccArchives[] = { "libstdc++.a(", "libsupc++.a(", "libgcc.a(",
+		                                           "libgcc_eh.a(", "libemutls_w.a(", "libheapt_w.a(" };
+		const char* fileName = strrchr(parser->path(), '/');
+		fileName = fileName ? fileName + 1 : parser->path();
+		for (const char* archive : gccArchives) {
+			if ( strncmp(fileName, archive, strlen(archive)) == 0 )
+				return;
+		}
+	}
+	// ld64-port end
 	if ( funcAddr != CFI_INVALID_ADDRESS ) {
 		// atoms are not constructed yet, so scan symbol table for labels
 		const char* name = parser->scanSymbolTableForAddress(funcAddr);
@@ -4604,6 +4956,13 @@ bool CFISection<arm64>::needsRelocating()
 	return true;
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+bool CFISection<arm64_32>::needsRelocating()
+{
+	return true;
+}
+#endif
 
 template <typename A>
 bool CFISection<A>::needsRelocating()
@@ -4614,8 +4973,10 @@ bool CFISection<A>::needsRelocating()
 template <>
 void CFISection<x86_64>::cfiParse(class Parser<x86_64>& parser, uint8_t* buffer,
 									libunwind::CFI_Atom_Info<CFISection<x86_64>::OAS> cfiArray[],
-									uint32_t& count, const pint_t cuStarts[], uint32_t cuCount)
+									uint32_t& count, const ld::Set<pint_t>& cuStarts, bool canEncodeToDwarf)
 {
+	if ( this->_machOSection->reloff() + (this->_machOSection->nreloc() * sizeof(macho_relocation_info<P>)) > parser.fileLength() )
+		throwf("relocations for section %s/%s extends beyond end of file,", this->_machOSection->segname(), makeSectionName(this->_machOSection) );
 	const uint32_t sectionSize = this->_machOSection->size();
 	// copy __eh_frame data to buffer
 	memcpy(buffer, file().fileContent() + this->_machOSection->offset(), sectionSize);
@@ -4670,7 +5031,7 @@ void CFISection<x86_64>::cfiParse(class Parser<x86_64>& parser, uint8_t* buffer,
 	const char* msg;
 	msg = libunwind::DwarfInstructions<OAS, libunwind::Registers_x86_64>::parseCFIs(
 							oas, this->_machOSection->addr(), this->_machOSection->size(), 
-							cuStarts, cuCount, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(), 
+							cuStarts, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(), canEncodeToDwarf,
 							cfiArray, count, (void*)&parser, warnFunc);
 	if ( msg != NULL ) 
 		throwf("malformed __eh_frame section: %s", msg);
@@ -4679,7 +5040,7 @@ void CFISection<x86_64>::cfiParse(class Parser<x86_64>& parser, uint8_t* buffer,
 template <>
 void CFISection<x86>::cfiParse(class Parser<x86>& parser, uint8_t* buffer, 
 									libunwind::CFI_Atom_Info<CFISection<x86>::OAS> cfiArray[],
-									uint32_t& count, const pint_t cuStarts[], uint32_t cuCount)
+									uint32_t& count, const ld::Set<pint_t>& cuStarts, bool canEncodeToDwarf)
 {
 	// create ObjectAddressSpace object for use by libunwind
 	OAS oas(*this, (uint8_t*)this->file().fileContent()+this->_machOSection->offset());
@@ -4688,13 +5049,14 @@ void CFISection<x86>::cfiParse(class Parser<x86>& parser, uint8_t* buffer,
 	const char* msg;
 	msg = libunwind::DwarfInstructions<OAS, libunwind::Registers_x86>::parseCFIs(
 							oas, this->_machOSection->addr(), this->_machOSection->size(), 
-							cuStarts, cuCount, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(),
+							cuStarts, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(), canEncodeToDwarf,
 							cfiArray, count, (void*)&parser, warnFunc);
 	if ( msg != NULL ) 
 		throwf("malformed __eh_frame section: %s", msg);
 }
 
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 // need to change libunwind parseCFIs() to work for ppc
 template <>
 void CFISection<ppc>::cfiParse(class Parser<ppc>& parser, uint8_t* buffer,
@@ -4722,11 +5084,12 @@ void CFISection<ppc64>::cfiParse(class Parser<ppc64>& parser, uint8_t* buffer,
 	// libunwind does not support ppc64
 	assert(count == 0);
 }
+#endif // SUPPORT_ARCH_ppc
 
 template <>
 void CFISection<arm>::cfiParse(class Parser<arm>& parser, uint8_t* buffer, 
 									libunwind::CFI_Atom_Info<CFISection<arm>::OAS> cfiArray[],
-									uint32_t& count, const pint_t cuStarts[], uint32_t cuCount)
+									uint32_t& count, const ld::Set<pint_t>& cuStarts, bool canEncodeToDwarf)
 {
 	if ( !parser.armUsesZeroCostExceptions() ) {
 		// most arm do not use zero cost exceptions
@@ -4740,7 +5103,7 @@ void CFISection<arm>::cfiParse(class Parser<arm>& parser, uint8_t* buffer,
 	const char* msg;
 	msg = libunwind::DwarfInstructions<OAS, libunwind::Registers_arm>::parseCFIs(
 							oas, this->_machOSection->addr(), this->_machOSection->size(), 
-							cuStarts, cuCount, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(),
+							cuStarts, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(), canEncodeToDwarf,
 							cfiArray, count, (void*)&parser, warnFunc);
 	if ( msg != NULL ) 
 		throwf("malformed __eh_frame section: %s", msg);
@@ -4751,7 +5114,7 @@ void CFISection<arm>::cfiParse(class Parser<arm>& parser, uint8_t* buffer,
 template <>
 void CFISection<arm64>::cfiParse(class Parser<arm64>& parser, uint8_t* buffer, 
 									libunwind::CFI_Atom_Info<CFISection<arm64>::OAS> cfiArray[],
-									uint32_t& count, const pint_t cuStarts[], uint32_t cuCount)
+									uint32_t& count, const ld::Set<pint_t>& cuStarts, bool canEncodeToDwarf)
 {
 	// copy __eh_frame data to buffer
 	const uint32_t sectionSize = this->_machOSection->size();
@@ -4810,13 +5173,90 @@ void CFISection<arm64>::cfiParse(class Parser<arm64>& parser, uint8_t* buffer,
 	const char* msg;
 	msg = libunwind::DwarfInstructions<OAS, libunwind::Registers_arm64>::parseCFIs(
 							oas, this->_machOSection->addr(), this->_machOSection->size(), 
-							cuStarts, cuCount, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(),
+							cuStarts, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(), canEncodeToDwarf,
 							cfiArray, count, (void*)&parser, warnFunc);
 	if ( msg != NULL ) 
 		throwf("malformed __eh_frame section: %s", msg);
 }
 
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void CFISection<arm64_32>::cfiParse(class Parser<arm64_32>& parser, uint8_t* buffer, 
+									libunwind::CFI_Atom_Info<CFISection<arm64_32>::OAS> cfiArray[],
+									uint32_t& count, const ld::Set<pint_t>& cuStarts, bool canEncodeToDwarf)
+{
+	// copy __eh_frame data to buffer
+	memcpy(buffer, file().fileContent() + this->_machOSection->offset(), this->_machOSection->size());
+
+	// and apply relocations
+	const macho_relocation_info<P>* relocs = (macho_relocation_info<P>*)(file().fileContent() + this->_machOSection->reloff());
+	const macho_relocation_info<P>* relocsEnd = &relocs[this->_machOSection->nreloc()];
+	for (const macho_relocation_info<P>* reloc = relocs; reloc < relocsEnd; ++reloc) {
+		uint64_t* p64 = (uint64_t*)&buffer[reloc->r_address()];
+		uint32_t* p32 = (uint32_t*)&buffer[reloc->r_address()];
+		uint32_t addend32 = E::get32(*p32); 
+		uint64_t addend64 = E::get64(*p64); 
+		uint64_t value = 0;
+		switch ( reloc->r_type() ) {
+			case ARM64_RELOC_SUBTRACTOR:	
+				value =  0 - parser.symbolFromIndex(reloc->r_symbolnum()).n_value();
+				++reloc;
+				if ( reloc->r_extern() )
+					value += parser.symbolFromIndex(reloc->r_symbolnum()).n_value();
+				break;
+			case ARM64_RELOC_UNSIGNED:
+				value = parser.symbolFromIndex(reloc->r_symbolnum()).n_value();
+				break;
+			case ARM64_RELOC_POINTER_TO_GOT:
+				// this is used for the reference to the personality function in CIEs
+				// store the symbol number of the personality function for later use as a Fixup
+				value = reloc->r_symbolnum();
+				addend32 = 0;
+				addend64 = 0;
+				break;
+			default:
+				fprintf(stderr, "CFISection::cfiParse() unexpected relocation type at r_address=0x%08X\n", reloc->r_address());
+				break;
+		}
+		switch ( reloc->r_length() ) {
+			case 3:
+				E::set64(*p64, value + addend64);
+				break;
+			case 2:
+				E::set32(*p32, value + addend32);
+				break;
+			default:
+				fprintf(stderr, "CFISection::cfiParse() unexpected relocation size at r_address=0x%08X\n", reloc->r_address());
+				break;
+		}
+	}
+	
+	
+	// create ObjectAddressSpace object for use by libunwind
+	OAS oas(*this, buffer);
+	
+	// use libuwind to parse __eh_frame data into array of CFI_Atom_Info
+	const char* msg;
+	msg = libunwind::DwarfInstructions<OAS, libunwind::Registers_arm64>::parseCFIs(
+							oas, this->_machOSection->addr(), this->_machOSection->size(), 
+							cuStarts, parser.keepDwarfUnwind(), parser.forceDwarfConversion(), parser.neverConvertDwarf(), canEncodeToDwarf,
+							cfiArray, count, (void*)&parser, warnFunc);
+	if ( msg != NULL ) 
+		throwf("malformed __eh_frame section: %s", msg);
+}
+#endif
+
+#if SUPPORT_ARCH_riscv32
+template <>
+void CFISection<riscv32>::cfiParse(class Parser<riscv32>& parser, uint8_t* buffer,
+									libunwind::CFI_Atom_Info<CFISection<riscv32>::OAS> cfiArray[],
+									uint32_t& count, const ld::Set<pint_t>& cuStarts, bool canEncodeToDwarf)
+{
+	throwf("exceptions not currently supported for this architecture");
+	return;
+}
+#endif
 
 template <typename A>
 uint32_t CFISection<A>::computeAtomCount(class Parser<A>& parser, 
@@ -4854,8 +5294,12 @@ template <> bool CFISection<x86_64>::bigEndian() { return false; }
 template <> bool CFISection<x86>::bigEndian() { return false; }
 template <> bool CFISection<arm>::bigEndian() { return false; }
 template <> bool CFISection<arm64>::bigEndian() { return false; }
-template <> bool CFISection<ppc>::bigEndian() { return true; }
-template <> bool CFISection<ppc64>::bigEndian() { return true; }
+#if SUPPORT_ARCH_arm64_32
+template <> bool CFISection<arm64_32>::bigEndian() { return false; }
+#endif
+#if SUPPORT_ARCH_riscv32
+template <> bool CFISection<riscv32>::bigEndian() { return false; }
+#endif
 
 template <>
 void CFISection<x86_64>::addCiePersonalityFixups(class Parser<x86_64>& parser, const CFI_Atom_Info* cieInfo)
@@ -4928,6 +5372,30 @@ void CFISection<arm64>::addCiePersonalityFixups(class Parser<arm64>& parser, con
 }
 #endif
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void CFISection<arm64_32>::addCiePersonalityFixups(class Parser<arm64_32>& parser, const CFI_Atom_Info* cieInfo)
+{
+	uint8_t personalityEncoding = cieInfo->u.cieInfo.personality.encodingOfTargetAddress;
+	if ( personalityEncoding == 0x9B ) {
+		// compiler always produces ARM64_RELOC_GOT r_pcrel=1 to personality function
+		// CFISection<arm64>::cfiParse() set targetAddress to be symbolIndex + addressInCIE
+		uint32_t symbolIndex = cieInfo->u.cieInfo.personality.targetAddress 
+									- cieInfo->address - cieInfo->u.cieInfo.personality.offsetInCFI;
+		const macho_nlist<P>& sym = parser.symbolFromIndex(symbolIndex);
+		const char* personalityName = parser.nameFromSymbol(sym);
+
+		Atom<arm64_32>* cieAtom = this->findAtomByAddress(cieInfo->address);
+		Parser<arm64_32>::SourceLocation src(cieAtom, cieInfo->u.cieInfo.personality.offsetInCFI);
+		parser.addFixup(src, ld::Fixup::k1of2, ld::Fixup::kindSetTargetAddress, false, personalityName);
+		parser.addFixup(src, ld::Fixup::k2of2, ld::Fixup::kindStoreARM64PCRelToGOT);
+	}
+	else if ( personalityEncoding != 0 ) {
+		throwf("unsupported address encoding (%02X) of personality function in CIE", 
+				personalityEncoding);
+	}
+}
+#endif
 
 template <>
 void CFISection<arm>::addCiePersonalityFixups(class Parser<arm>& parser, const CFI_Atom_Info* cieInfo)
@@ -4951,6 +5419,7 @@ void CFISection<arm>::addCiePersonalityFixups(class Parser<arm>& parser, const C
 	}
 }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <>
 void CFISection<ppc>::addCiePersonalityFixups(class Parser<ppc>& parser, const CFI_Atom_Info* cieInfo)
 {
@@ -4973,6 +5442,7 @@ void CFISection<ppc>::addCiePersonalityFixups(class Parser<ppc>& parser, const C
 			personalityEncoding);
 	}
 }
+#endif // SUPPORT_ARCH_ppc
 
 template <typename A>
 void CFISection<A>::addCiePersonalityFixups(class Parser<A>& parser, const CFI_Atom_Info* cieInfo)
@@ -5026,6 +5496,7 @@ void CFISection<A>::makeFixups(class Parser<A>& parser, const struct Parser<A>::
 						break;
 					}
 					// else fall into 32-bit case
+					[[clang::fallthrough]];
 				case DW_EH_PE_pcrel|DW_EH_PE_sdata4:
 					parser.addFixup(fdeToFuncSrc, ld::Fixup::k1of4, ld::Fixup::kindSetTargetAddress, functionAtom);
 					parser.addFixup(fdeToFuncSrc, ld::Fixup::k2of4, ld::Fixup::kindSubtractTargetAddress, fdeAtom);
@@ -5049,6 +5520,7 @@ void CFISection<A>::makeFixups(class Parser<A>& parser, const struct Parser<A>::
 							break;
 						}
 						// else fall into 32-bit case
+						[[clang::fallthrough]];
 					case DW_EH_PE_pcrel|DW_EH_PE_sdata4:
 						parser.addFixup(fdeToLsdaSrc, ld::Fixup::k1of4, ld::Fixup::kindSetTargetAddress, lsdaAtom);
 						parser.addFixup(fdeToLsdaSrc, ld::Fixup::k2of4, ld::Fixup::kindSubtractTargetAddress, fdeAtom);
@@ -5275,6 +5747,26 @@ const char* CUSection<arm64>::personalityName(class Parser<arm64>& parser, const
 }
 #endif
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+const char* CUSection<arm64_32>::personalityName(class Parser<arm64_32>& parser, const macho_relocation_info<arm64_32::P>* reloc)
+{
+	if ( reloc->r_extern() ) {
+		assert((reloc->r_type() == ARM64_RELOC_UNSIGNED) && "wrong reloc type on personality column in __compact_unwind section");
+		const macho_nlist<P>& sym = parser.symbolFromIndex(reloc->r_symbolnum());
+		return parser.nameFromSymbol(sym);
+	}
+	else {
+		const pint_t* content = (pint_t*)(this->file().fileContent() + this->_machOSection->offset() + reloc->r_address());
+		pint_t personalityAddr = *content;
+		Section<arm64_32>* personalitySection = parser.sectionForAddress(personalityAddr);
+		assert((personalitySection->type() == ld::Section::typeCode) && "personality column in __compact_unwind section is not pointer to function");
+		// atoms may not be constructed yet, so scan symbol table for labels
+		const char* name = parser.scanSymbolTableForAddress(personalityAddr);
+		return name;
+	}
+}
+#endif
 
 #if SUPPORT_ARCH_arm_any
 template <>
@@ -5340,20 +5832,22 @@ bool CUSection<arm64>::encodingMeansUseDwarf(compact_unwind_encoding_t enc)
 }
 #endif
 
-/* No unwind headers saying anything about PPC to be found anywhere. So the
- * encoding shouldn't be able to ask for DWARF. */
+#if SUPPORT_ARCH_arm64_32
 template <>
-bool CUSection<ppc>::encodingMeansUseDwarf(compact_unwind_encoding_t enc)
+bool CUSection<arm64_32>::encodingMeansUseDwarf(compact_unwind_encoding_t enc)
 {
+	return ((enc & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_DWARF);
+}
+#endif
+
+#if SUPPORT_ARCH_riscv32
+template <>
+bool CUSection<riscv32>::encodingMeansUseDwarf(compact_unwind_encoding_t enc)
+{
+	throwf("compact unwind not currently supported for this architecture");
 	return false;
 }
-
-template <>
-bool CUSection<ppc64>::encodingMeansUseDwarf(compact_unwind_encoding_t enc)
-{
-	return false;
-}
-
+#endif
 
 template <typename A>
 int CUSection<A>::infoSorter(const void* l, const void* r)
@@ -5545,7 +6039,7 @@ uint32_t SymboledSection<A>::computeAtomCount(class Parser<A>& parser,
 	while ( it.next(parser, *this, sectNum, startAddr, endAddr, &addr, &size, &sym) ) {
 		++count;
 	}
-	//fprintf(stderr, "computeAtomCount(%s,%s) => %d\n", this->segmentName(), this->sectionName(), count);
+	//fprintf(stderr, "computeAtomCount(%s,%s) => %d, %s\n", this->segmentName(), this->sectionName(), count, parser.path());
 	return count;
 }
 
@@ -5603,6 +6097,21 @@ ld::Atom::SymbolTableInclusion ImplicitSizeSection<arm64>::symbolTableInclusion(
 	return ld::Atom::symbolTableInWithRandomAutoStripLabel;
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+ld::Atom::SymbolTableInclusion ImplicitSizeSection<arm64_32>::symbolTableInclusion()
+{
+	return ld::Atom::symbolTableInWithRandomAutoStripLabel;
+}
+#endif
+
+#if SUPPORT_ARCH_riscv32
+template <>
+ld::Atom::SymbolTableInclusion ImplicitSizeSection<riscv32>::symbolTableInclusion()
+{
+	return ld::Atom::symbolTableInWithRandomAutoStripLabel;
+}
+#endif
 
 template <typename A>
 ld::Atom::SymbolTableInclusion ImplicitSizeSection<A>::symbolTableInclusion()
@@ -5904,17 +6413,21 @@ ld::Fixup::Kind NonLazyPointerSection<arm64>::fixupKind()
 	return ld::Fixup::kindStoreLittleEndian64;
 }
 
+#if SUPPORT_ARCH_arm64_32
 template <>
-ld::Fixup::Kind NonLazyPointerSection<ppc>::fixupKind()
+ld::Fixup::Kind NonLazyPointerSection<arm64_32>::fixupKind()
 {
-	return ld::Fixup::kindStoreBigEndian32;
+	return ld::Fixup::kindStoreLittleEndian32;
 }
+#endif
 
+#if SUPPORT_ARCH_riscv32
 template <>
-ld::Fixup::Kind NonLazyPointerSection<ppc64>::fixupKind()
+ld::Fixup::Kind NonLazyPointerSection<riscv32>::fixupKind()
 {
-	return ld::Fixup::kindStoreBigEndian64;
+	return ld::Fixup::kindStoreLittleEndian32;
 }
+#endif
 
 template <>
 void NonLazyPointerSection<x86_64>::makeFixups(class Parser<x86_64>& parser, const struct Parser<x86_64>::CFI_CU_InfoArrays&)
@@ -6072,7 +6585,13 @@ void TLVPointerSection<arm>::makeFixups(class Parser<arm>& parser, const struct 
 		target.weakImport = false;
 		target.addend = 0;
 		if ( symIndex == INDIRECT_SYMBOL_LOCAL ) {
-			throwf("unexpected INDIRECT_SYMBOL_LOCAL in section %s", this->sectionName());
+			// use direct reference for local symbols
+			const pint_t* nlpContent = (pint_t*)(this->file().fileContent() + sect->offset() + addr - sect->addr());
+			pint_t targetAddr = P::getP(*nlpContent);
+			target.atom = parser.findAtomByAddress(targetAddr);
+			target.weakImport = false;
+			target.addend = 0;
+			assert(target.atom->contentType() == ld::Atom::ContentType::typeTLV);
 		}
 		else {
 			const macho_nlist<P>& sym = parser.symbolFromIndex(symIndex);
@@ -6595,6 +7114,25 @@ bool Section<x86_64>::addRelocFixup(class Parser<x86_64>& parser, const macho_re
 					parser.addFixups(src, ld::Fixup::kindStoreLittleEndian32, target);
 					break;
 				case 3:
+					// Warn about atoms with alignment smaller than pointer size.
+					// They may randomly lead to unaligned pointers depending on the final layout.
+					if ( (src.atom->_alignmentPowerOf2 < 3) && parser.avoidMisalignedPointers() ) {
+						warning("alignment (%llu) of atom '%s' is too small and may result in unaligned pointers ",
+								 1ULL << src.atom->_alignmentPowerOf2, src.atom->name());
+					}
+					// rdar://94118705 account for the atom modulus when checking if it may cross a page boundry.
+					// Do this only when the atom has at least a pointer size alignment, otherwise we might introduce
+					// unaligned pointers by changing the atom's alignment.
+					// rdar://104224215 (ld64 shouldn't attempt to avoid misaligned pointers in files without subsections via symbols)
+					if ( !this->addFollowOnFixups() && parser.avoidMisalignedPointers() && (src.atom->_alignmentPowerOf2 >= 3) && (((src.offsetInAtom + src.atom->_alignmentModulus) & 0x7) != 0) ) {
+					       // rdar://85230486 atom has misaligned pointer, over-align atom so the misaligned pointer will not cross a page boundary
+					       uint64_t atomSize = src.atom->size() + src.atom->_alignmentModulus;
+					       uint64_t currentAlign = (1ULL << src.atom->alignment().powerOf2);
+					       // assume 4k page size for x86, increasing alignment won't guarantee aligned pointers if atom is larger than the page size
+					       if ( currentAlign < atomSize && atomSize <= 0x1000 ) {
+						       src.atom->_alignmentPowerOf2 = 64 - __builtin_clzl(atomSize - 1);
+					       }
+				        }
 					parser.addFixups(src, ld::Fixup::kindStoreLittleEndian64, target);
 					break;
 			}
@@ -6975,6 +7513,7 @@ bool Section<x86>::addRelocFixup(class Parser<x86>& parser, const macho_relocati
 }
 
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 	
 //
 // ppc and ppc64 both use the same relocations, so process them in one common routine
@@ -7374,6 +7913,7 @@ bool Section<ppc64>::addRelocFixup(class Parser<ppc64>& parser, const macho_relo
 {
 	return addRelocFixup_powerpc(parser, reloc);
 }
+#endif // SUPPORT_ARCH_ppc
 
 
 
@@ -7631,6 +8171,14 @@ bool Section<arm>::addRelocFixup(class Parser<arm>& parser, const macho_relocati
 					throwf("bad r_value (0x%08X) for ARM_RELOC_VANILLA\n", sreloc->r_value());
 				contentValue = LittleEndian::get32(*fixUpPtr);
 				target.addend = (int64_t)contentValue - (int64_t)(target.atom->_objAddress);
+				if ( (uint64_t)target.addend == target.atom->size() ) {
+					// reloc is to end of atom.  If this atom has a follow on atom, change target to it
+					Atom<arm>* nextAtom = target.atom + 1;
+					if ( _altEntries.count(nextAtom) ) {
+						target.atom = nextAtom;
+						target.addend = 0;
+					}
+				}
 				if ( target.atom->isThumb() )
 					target.addend &= -2; // remove thumb bit
 				parser.addFixups(src, ld::Fixup::kindStoreLittleEndian32, target);
@@ -7932,6 +8480,23 @@ bool Section<arm64>::addRelocFixup(class Parser<arm64>& parser, const macho_relo
 					parser.addFixups(src, ld::Fixup::kindStoreLittleEndian32, target);
 					break;
 				case 3:
+					// Warn about atoms with alignment smaller than pointer size.
+					// They may randomly lead to unaligned pointers depending on the final layout.
+					if ( (src.atom->_alignmentPowerOf2 < 3) && parser.avoidMisalignedPointers() ) {
+						warning("alignment (%llu) of atom '%s' is too small and may result in unaligned pointers ",
+								 1ULL << src.atom->_alignmentPowerOf2, src.atom->name());
+					}
+					// rdar://94118705 account for the atom modulus when checking if it may cross a page boundry.
+					// Do this only when the atom has at least a pointer size alignment, otherwise we might introduce
+					// unaligned pointers by changing the atom's alignment.
+					if ( parser.avoidMisalignedPointers() && (src.atom->_alignmentPowerOf2 >= 3) && (((src.offsetInAtom + src.atom->_alignmentModulus) & 0x7) != 0) ) {
+					       // rdar://85230486 atom has misaligned pointer, over-align atom so the misaligned pointer will not cross a page boundary
+					       uint64_t atomSize = src.atom->size() + src.atom->_alignmentModulus;
+					       uint64_t currentAlign = (1ULL << src.atom->alignment().powerOf2);
+					       if ( currentAlign <  atomSize ) {
+						       src.atom->_alignmentPowerOf2 = 64 - __builtin_clzl(atomSize - 1);
+					       }
+				        }
 					parser.addFixups(src, ld::Fixup::kindStoreLittleEndian64, target);
 					break;
 			}
@@ -8180,14 +8745,34 @@ bool Section<arm64>::addRelocFixup(class Parser<arm64>& parser, const macho_relo
 				}
 			}
 			bool isAuthenticated = (contentValue & (1ULL << 63)) != 0;
-			if (!isAuthenticated)
+			if (!isAuthenticated) {
 				throw "ARM64_RELOC_AUTHENTICATED_POINTER value must have authenticated bit set";
+			}
 			switch ( reloc->r_length() ) {
 				case 0:
 				case 1:
 				case 2:
 					throw "length < 3 and ARM64_RELOC_AUTHENTICATED_POINTER not supported";
 				case 3:
+#if 0 // FIXME: enable after checking SWB
+					// Warn about atoms with alignment smaller than pointer size.
+					// They may randomly lead to unaligned pointers depending on the final layout.
+					if ( (src.atom->_alignmentPowerOf2 < 3) && parser.avoidMisalignedPointers() ) {
+						warning("alignment (%llu) of atom '%s' is too small and may result in unaligned pointers ",
+								 1ULL << src.atom->_alignmentPowerOf2, src.atom->name());
+					}
+					// rdar://94118705 account for the atom modulus when checking if it may cross a page boundry.
+					// Do this only when the atom has at least a pointer size alignment, otherwise we might introduce
+					// unaligned pointers by changing the atom's alignment.
+					if ( parser.avoidMisalignedPointers() && (src.atom->_alignmentPowerOf2 >= 3) && (((src.offsetInAtom + src.atom->_alignmentModulus) & 0x7) != 0) ) {
+					   // rdar://85230486 atom has misaligned pointer, over-align atom so the misaligned pointer will not cross a page boundary
+					   uint64_t atomSize = src.atom->size() + src.atom->_alignmentModulus;
+					   uint64_t currentAlign = (1ULL << src.atom->alignment().powerOf2);
+					   if ( currentAlign <  atomSize ) {
+						   src.atom->_alignmentPowerOf2 = 64 - __builtin_clzl(atomSize - 1);
+					   }
+					}
+#endif
 					if (parser._supportsAuthenticatedPointers)
 						parser.addFixups(src, ld::Fixup::kindStoreLittleEndianAuth64, target);
 					else
@@ -8204,6 +8789,512 @@ bool Section<arm64>::addRelocFixup(class Parser<arm64>& parser, const macho_relo
 }
 #endif
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+bool Section<arm64_32>::addRelocFixup(class Parser<arm64_32>& parser, const macho_relocation_info<P>* reloc)
+{
+	bool result = false;
+	Parser<arm64_32>::SourceLocation	src;
+	Parser<arm64_32>::TargetDesc		target = { NULL, NULL, false, 0 };
+	Parser<arm64_32>::TargetDesc		toTarget;
+	int32_t prefixRelocAddend = 0;
+	if ( reloc->r_type() == ARM64_RELOC_ADDEND ) {
+		uint32_t rawAddend = reloc->r_symbolnum(); 
+		prefixRelocAddend = rawAddend;
+		if ( rawAddend & 0x00800000 )
+			prefixRelocAddend |= 0xFF000000; // sign extend 24-bit signed int to 32-bits
+		uint32_t addendAddress = reloc->r_address();
+		++reloc;  //advance to next reloc record
+		result = true;
+		if ( reloc->r_address() != addendAddress )
+			throw "ARM64_RELOC_ADDEND r_address does not match next reloc's r_address";
+	}
+	const macho_section<P>* sect = this->machoSection();
+	uint64_t srcAddr = sect->addr() + reloc->r_address();
+	src.atom = this->findAtomByAddress(srcAddr);
+	src.offsetInAtom = srcAddr - src.atom->_objAddress;
+	const uint8_t* fixUpPtr = file().fileContent() + sect->offset() + reloc->r_address();
+	uint64_t contentValue = 0;
+	const macho_relocation_info<arm64_32::P>* nextReloc = &reloc[1];
+	bool useDirectBinding;
+	uint32_t instruction;
+	uint32_t encodedAddend;
+	switch ( reloc->r_length() ) {
+		case 0:
+			contentValue = *fixUpPtr;
+			break;
+		case 1:
+			contentValue = (int64_t)(int16_t)E::get16(*((uint16_t*)fixUpPtr));
+			break;
+		case 2:
+			contentValue = (int64_t)(int32_t)E::get32(*((uint32_t*)fixUpPtr));
+			break;
+		case 3:
+			contentValue = E::get64(*((uint64_t*)fixUpPtr));
+			break;
+	}
+	if ( reloc->r_extern() ) {
+		const macho_nlist<P>& sym = parser.symbolFromIndex(reloc->r_symbolnum());
+		const char* symbolName = parser.nameFromSymbol(sym);
+		if ( ((sym.n_type() & N_TYPE) == N_SECT) && (((sym.n_type() & N_EXT) == 0) || (symbolName[0] == 'L') || (symbolName[0] == 'l')) ) {
+			// use direct reference for local symbols
+			parser.findTargetFromAddressAndSectionNum(sym.n_value(), sym.n_sect(), target);
+			//target.addend += contentValue;
+		}
+		else if ( ((sym.n_type() & N_TYPE) == N_SECT) && (src.atom->_objAddress <= sym.n_value()) && (sym.n_value() < (src.atom->_objAddress+src.atom->size())) ) {
+			// <rdar://problem/13700961> spurious warning when weak function has reference to itself
+			// use direct reference when atom targets itself
+			target.atom = src.atom;
+			target.name = NULL;
+		}
+		else {
+			target.name = symbolName;
+			target.weakImport = parser.weakImportFromSymbol(sym);
+			//target.addend = contentValue;
+		}
+		// cfstrings should always use direct reference to backing store
+		if ( (this->type() == ld::Section::typeCFString) && (src.offsetInAtom != 0) ) {
+			parser.findTargetFromAddressAndSectionNum(sym.n_value(), sym.n_sect(), target);
+			//target.addend = contentValue;
+		}
+	}
+	else {
+		if ( reloc->r_pcrel()  )
+			contentValue += srcAddr;
+		parser.findTargetFromAddressAndSectionNum(contentValue, reloc->r_symbolnum(), target);
+	}
+	switch ( reloc->r_type() ) {
+		case ARM64_RELOC_UNSIGNED:
+			if ( reloc->r_pcrel() )
+				throw "pcrel and ARM64_RELOC_UNSIGNED not supported";
+			if ( reloc->r_extern() )
+				target.addend = contentValue;
+			switch ( reloc->r_length() ) {
+				case 0:
+				case 1:
+					throw "length < 2 and ARM64_RELOC_UNSIGNED not supported";
+				case 2:
+					parser.addFixups(src, ld::Fixup::kindStoreLittleEndian32, target);
+					break;
+				case 3:
+					// FIXME: temp work around for PerfUtils project
+					if ( strstr(parser._file->path(), "PerfUtils") == nullptr )
+						throw "ARM64_RELOC_UNSIGNED with length=2 not supported (64-bit pointer in arm64_32)";
+					break;
+			}
+			break;
+		case ARM64_RELOC_BRANCH26:
+			if ( ! reloc->r_pcrel() )
+				throw "not pcrel and ARM64_RELOC_BRANCH26 not supported";
+			if ( ! reloc->r_extern() ) 
+				throw "r_extern == 0 and ARM64_RELOC_BRANCH26 not supported";
+			if ( reloc->r_length() != 2 )
+				throw "r_length != 2 and ARM64_RELOC_BRANCH26 not supported";
+			if ( (target.name != NULL) && (strncmp(target.name, "___dtrace_probe$", 16) == 0) ) {
+				parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindStoreARM64DtraceCallSiteNop, false, target.name);
+				parser.addDtraceExtraInfos(src, &target.name[16]);
+			}
+			else if ( (target.name != NULL) && (strncmp(target.name, "___dtrace_isenabled$", 20) == 0) ) {
+				parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindStoreARM64DtraceIsEnableSiteClear, false, target.name);
+				parser.addDtraceExtraInfos(src, &target.name[20]);
+			}
+			else {
+				target.addend = prefixRelocAddend;
+				instruction = contentValue;
+				encodedAddend = (instruction & 0x03FFFFFF) << 2;
+				if ( encodedAddend != 0 ) {
+					if ( prefixRelocAddend == 0 ) {
+						warning("branch26 instruction at 0x%08X has embedded addend. ARM64_RELOC_ADDEND should be used instead", reloc->r_address());
+						target.addend = encodedAddend;
+					}
+					else {
+						throwf("branch26 instruction at 0x%08X has embedded addend and ARM64_RELOC_ADDEND also used", reloc->r_address());
+					}
+				}
+				parser.addFixups(src, ld::Fixup::kindStoreARM64Branch26, target);
+			}
+			break;
+		case ARM64_RELOC_PAGE21:
+			if ( ! reloc->r_pcrel() )
+				throw "not pcrel and ARM64_RELOC_PAGE21 not supported";
+			if ( ! reloc->r_extern() ) 
+				throw "r_extern == 0 and ARM64_RELOC_PAGE21 not supported";
+			if ( reloc->r_length() != 2 ) 
+				throw "length != 2 and ARM64_RELOC_PAGE21 not supported";
+			target.addend = prefixRelocAddend;
+			instruction = contentValue;
+			encodedAddend  = ((instruction & 0x60000000) >> 29) | ((instruction & 0x01FFFFE0) >> 3);
+			encodedAddend *= 4096; // internally addend is in bytes, so scale
+			if ( encodedAddend != 0 ) {
+				if ( prefixRelocAddend == 0 ) {
+					warning("adrp instruction at 0x%08X has embedded addend. ARM64_RELOC_ADDEND should be used instead", reloc->r_address());
+					target.addend = encodedAddend;
+				}
+				else {
+					throwf("adrp instruction at 0x%08X has embedded addend and ARM64_RELOC_ADDEND also used", reloc->r_address());
+				}
+			}
+			parser.addFixups(src, ld::Fixup::kindStoreARM64Page21, target);
+			break;
+		case ARM64_RELOC_PAGEOFF12:
+			if ( reloc->r_pcrel() )
+				throw "pcrel and ARM64_RELOC_PAGEOFF12 not supported";
+			if ( ! reloc->r_extern() ) 
+				throw "r_extern == 0 and ARM64_RELOC_PAGEOFF12 not supported";
+			if ( reloc->r_length() != 2 ) 
+				throw "length != 2 and ARM64_RELOC_PAGEOFF12 not supported";
+			target.addend = prefixRelocAddend;
+			instruction = contentValue;
+			encodedAddend = ((instruction & 0x003FFC00) >> 10);
+            // internally addend is in bytes.  Some instructions have an implicit scale factor
+            if ( (instruction & 0x3B000000) == 0x39000000 ) {
+                switch ( instruction & 0xC0000000 ) {
+                    case 0x00000000:
+                        break;
+                    case 0x40000000:
+                        encodedAddend *= 2;
+                        break;
+                    case 0x80000000:
+                        encodedAddend *= 4;
+                        break;
+                    case 0xC0000000:
+                        encodedAddend *= 8;
+                        break;
+				}
+            }
+			if ( encodedAddend != 0 ) {
+				if ( prefixRelocAddend == 0 ) {
+					warning("pageoff12 instruction at 0x%08X has embedded addend. ARM64_RELOC_ADDEND should be used instead", reloc->r_address());
+					target.addend = encodedAddend;
+				}
+				else {	
+					throwf("pageoff12 instruction at 0x%08X has embedded addend and ARM64_RELOC_ADDEND also used", reloc->r_address());
+				}
+			}
+			parser.addFixups(src, ld::Fixup::kindStoreARM64PageOff12, target);
+			break;
+		case ARM64_RELOC_GOT_LOAD_PAGE21:
+			if ( ! reloc->r_pcrel() )
+				throw "not pcrel and ARM64_RELOC_GOT_LOAD_PAGE21 not supported";
+			if ( ! reloc->r_extern() ) 
+				throw "r_extern == 0 and ARM64_RELOC_GOT_LOAD_PAGE21 not supported";
+			if ( reloc->r_length() != 2 ) 
+				throw "length != 2 and ARM64_RELOC_GOT_LOAD_PAGE21 not supported";
+			if ( prefixRelocAddend != 0 )
+				throw "ARM64_RELOC_ADDEND followed by ARM64_RELOC_GOT_LOAD_PAGE21 not supported";
+			instruction = contentValue;
+			target.addend = ((instruction & 0x60000000) >> 29) | ((instruction & 0x01FFFFE0) >> 3);
+            if ( target.addend != 0 )
+                throw "non-zero addend with ARM64_RELOC_GOT_LOAD_PAGE21 is not supported";
+			parser.addFixups(src, ld::Fixup::kindStoreARM64GOTLoadPage21, target);
+			break;
+		case ARM64_RELOC_GOT_LOAD_PAGEOFF12:
+			if ( reloc->r_pcrel() )
+				throw "pcrel and ARM64_RELOC_GOT_LOAD_PAGEOFF12 not supported";
+			if ( ! reloc->r_extern() ) 
+				throw "r_extern == 0 and ARM64_RELOC_GOT_LOAD_PAGEOFF12 not supported";
+			if ( reloc->r_length() != 2 ) 
+				throw "length != 2 and ARM64_RELOC_GOT_LOAD_PAGEOFF12 not supported";
+			if ( prefixRelocAddend != 0 )
+				throw "ARM64_RELOC_ADDEND followed by ARM64_RELOC_GOT_LOAD_PAGEOFF12 not supported";
+			instruction = contentValue;
+			target.addend = ((instruction & 0x003FFC00) >> 10);
+			parser.addFixups(src, ld::Fixup::kindStoreARM64GOTLoadPageOff12, target);
+			break;
+		case ARM64_RELOC_TLVP_LOAD_PAGE21:
+			if ( ! reloc->r_pcrel() )
+				throw "not pcrel and ARM64_RELOC_TLVP_LOAD_PAGE21 not supported";
+			if ( ! reloc->r_extern() ) 
+				throw "r_extern == 0 and ARM64_RELOC_TLVP_LOAD_PAGE21 not supported";
+			if ( reloc->r_length() != 2 ) 
+				throw "length != 2 and ARM64_RELOC_TLVP_LOAD_PAGE21 not supported";
+			if ( prefixRelocAddend != 0 )
+				throw "ARM64_RELOC_ADDEND followed by ARM64_RELOC_TLVP_LOAD_PAGE21 not supported";
+			instruction = contentValue;
+			target.addend = ((instruction & 0x60000000) >> 29) | ((instruction & 0x01FFFFE0) >> 3);
+            if ( target.addend != 0 )
+                throw "non-zero addend with ARM64_RELOC_TLVP_LOAD_PAGE21 is not supported";
+			parser.addFixups(src, ld::Fixup::kindStoreARM64TLVPLoadPage21, target);
+			break;
+		case ARM64_RELOC_TLVP_LOAD_PAGEOFF12:
+			if ( reloc->r_pcrel() )
+				throw "pcrel and ARM64_RELOC_TLVP_LOAD_PAGEOFF12 not supported";
+			if ( ! reloc->r_extern() ) 
+				throw "r_extern == 0 and ARM64_RELOC_TLVP_LOAD_PAGEOFF12 not supported";
+			if ( reloc->r_length() != 2 ) 
+				throw "length != 2 and ARM64_RELOC_TLVP_LOAD_PAGEOFF12 not supported";
+			if ( prefixRelocAddend != 0 )
+				throw "ARM64_RELOC_ADDEND followed by ARM64_RELOC_TLVP_LOAD_PAGEOFF12 not supported";
+			instruction = contentValue;
+			target.addend = ((instruction & 0x003FFC00) >> 10);
+			parser.addFixups(src, ld::Fixup::kindStoreARM64TLVPLoadPageOff12, target);
+			break;
+		case ARM64_RELOC_SUBTRACTOR:
+			if ( reloc->r_pcrel() )
+				throw "ARM64_RELOC_SUBTRACTOR cannot be pc-relative";
+			if ( reloc->r_length() != 2 )
+				throw "ARM64_RELOC_SUBTRACTOR must have r_length of 2";
+			if ( !reloc->r_extern() )
+				throw "ARM64_RELOC_SUBTRACTOR must have r_extern=1";
+			if ( nextReloc->r_type() != ARM64_RELOC_UNSIGNED )
+				throw "ARM64_RELOC_SUBTRACTOR must be followed by ARM64_RELOC_UNSIGNED";
+			if ( prefixRelocAddend != 0 )
+				throw "ARM64_RELOC_ADDEND followed by ARM64_RELOC_SUBTRACTOR not supported";
+			result = true;
+			if ( nextReloc->r_pcrel() )
+				throw "ARM64_RELOC_UNSIGNED following a ARM64_RELOC_SUBTRACTOR cannot be pc-relative";
+			if ( nextReloc->r_length() != reloc->r_length() )
+				throw "ARM64_RELOC_UNSIGNED following a ARM64_RELOC_SUBTRACTOR must have same r_length";
+			if ( nextReloc->r_extern() ) {
+				const macho_nlist<P>& sym = parser.symbolFromIndex(nextReloc->r_symbolnum());
+				// use direct reference for local symbols
+				if ( ((sym.n_type() & N_TYPE) == N_SECT) && (((sym.n_type() & N_EXT) == 0) || (parser.nameFromSymbol(sym)[0] == 'L')) ) {
+					parser.findTargetFromAddressAndSectionNum(sym.n_value(), sym.n_sect(), toTarget);
+					toTarget.addend = contentValue;
+					useDirectBinding = true;
+				}
+				else {
+					toTarget.name = parser.nameFromSymbol(sym);
+					toTarget.weakImport = parser.weakImportFromSymbol(sym);
+					toTarget.addend = contentValue;
+					useDirectBinding = false;
+				}
+			}
+			else {
+				parser.findTargetFromAddressAndSectionNum(contentValue, nextReloc->r_symbolnum(), toTarget);
+				useDirectBinding = (toTarget.atom->scope() == ld::Atom::scopeTranslationUnit);
+			}
+			if ( useDirectBinding ) {
+				if ( (toTarget.atom->combine() == ld::Atom::combineByNameAndContent) || (toTarget.atom->combine() == ld::Atom::combineByNameAndReferences) )
+					parser.addFixup(src, ld::Fixup::k1of4, ld::Fixup::kindSetTargetAddress, ld::Fixup::bindingByContentBound, toTarget.atom);
+				else
+					parser.addFixup(src, ld::Fixup::k1of4, ld::Fixup::kindSetTargetAddress, toTarget.atom);
+			}
+			else
+				parser.addFixup(src, ld::Fixup::k1of4, ld::Fixup::kindSetTargetAddress, toTarget.weakImport, toTarget.name);
+			parser.addFixup(src, ld::Fixup::k2of4, ld::Fixup::kindAddAddend, toTarget.addend);
+			if ( target.atom == NULL )
+				parser.addFixup(src, ld::Fixup::k3of4, ld::Fixup::kindSubtractTargetAddress, false, target.name);
+			else
+				parser.addFixup(src, ld::Fixup::k3of4, ld::Fixup::kindSubtractTargetAddress, target.atom);
+			if ( reloc->r_length() == 2 )
+				parser.addFixup(src, ld::Fixup::k4of4, ld::Fixup::kindStoreLittleEndian32);
+			else
+				parser.addFixup(src, ld::Fixup::k4of4, ld::Fixup::kindStoreLittleEndian64);
+			break;
+		case ARM64_RELOC_POINTER_TO_GOT:
+			if ( ! reloc->r_extern() ) 
+				throw "r_extern == 0 and ARM64_RELOC_POINTER_TO_GOT not supported";
+			if ( prefixRelocAddend != 0 )
+				throw "ARM64_RELOC_ADDEND followed by ARM64_RELOC_POINTER_TO_GOT not supported";
+			if ( reloc->r_length() != 2 ) 
+				throw "r_length != 2 ARM64_RELOC_POINTER_TO_GOT not supported";
+
+			if ( reloc->r_pcrel() )
+				parser.addFixups(src, ld::Fixup::kindStoreARM64PCRelToGOT, target);
+			else
+				parser.addFixups(src, ld::Fixup::kindStoreARM64PointerToGOT32, target);
+			break;
+		default:
+			throwf("unknown relocation type %d", reloc->r_type());
+	}
+	return result;
+}
+#endif
+
+
+#if SUPPORT_ARCH_riscv32
+template <>
+void Section<riscv32>::targetFromExternReloc(class Parser<riscv32>& parser, Parser<riscv32>::SourceLocation& src, const macho_relocation_info<P>* reloc, Parser<riscv32>::TargetDesc& target)
+{
+	const macho_nlist<P>& sym = parser.symbolFromIndex(reloc->r_symbolnum());
+	const char* symbolName = parser.nameFromSymbol(sym);
+	if ( ((sym.n_type() & N_TYPE) == N_SECT) && (((sym.n_type() & N_EXT) == 0) || (symbolName[0] == 'L') || (symbolName[0] == 'l')) ) {
+		// use direct reference for local symbols
+		parser.findTargetFromAddressAndSectionNum(sym.n_value(), sym.n_sect(), target);
+		//target.addend += contentValue;
+	}
+	else if ( ((sym.n_type() & N_TYPE) == N_SECT) && (src.atom->_objAddress <= sym.n_value()) && (sym.n_value() < (src.atom->_objAddress+src.atom->size())) ) {
+		// <rdar://problem/13700961> spurious warning when weak function has reference to itself
+		// use direct reference when atom targets itself
+		target.atom = src.atom;
+		target.name = NULL;
+	}
+	else {
+		target.name = symbolName;
+		target.weakImport = parser.weakImportFromSymbol(sym);
+		//target.addend = contentValue;
+	}
+	// cfstrings should always use direct reference to backing store
+	if ( (this->type() == ld::Section::typeCFString) && (src.offsetInAtom != 0) ) {
+		parser.findTargetFromAddressAndSectionNum(sym.n_value(), sym.n_sect(), target);
+		//target.addend = contentValue;
+	}
+}
+
+template <>
+bool Section<riscv32>::addRelocFixup(class Parser<riscv32>& parser, const macho_relocation_info<P>* reloc)
+{
+	bool result = false;
+	Parser<riscv32>::SourceLocation	src;
+	Parser<riscv32>::TargetDesc		target = { NULL, NULL, false, 0 };
+
+	const macho_section<P>* sect = this->machoSection();
+	uint64_t srcAddr = sect->addr() + reloc->r_address();
+	src.atom = this->findAtomByAddress(srcAddr);
+	src.offsetInAtom = srcAddr - src.atom->_objAddress;
+	const uint8_t* fixUpPtr = file().fileContent() + sect->offset() + reloc->r_address();
+	uint32_t prefixRelocAddend = 0;
+	if ( reloc->r_type() == RISCV_RELOC_ADDEND ) {
+		uint32_t rawAddend = reloc->r_symbolnum();
+		prefixRelocAddend = rawAddend;
+		if ( rawAddend & 0x00800000 )
+			prefixRelocAddend |= 0xFF000000; // sign extend 24-bit signed int to 32-bits
+		uint32_t addendAddress = reloc->r_address();
+		++reloc;  //advance to next reloc record
+		result = true;
+		if ( reloc->r_address() != addendAddress )
+			throw "RISCV_RELOC_ADDEND r_address does not match next reloc's r_address";
+	}
+	uint64_t contentValue = 0;
+
+	switch ( reloc->r_length() ) {
+		case 0:
+			contentValue = *fixUpPtr;
+			break;
+		case 1:
+			contentValue = (int64_t)(int16_t)E::get16(*((uint16_t*)fixUpPtr));
+			break;
+		case 2:
+			contentValue = (int64_t)(int32_t)E::get32(*((uint32_t*)fixUpPtr));
+			break;
+		case 3:
+			contentValue = E::get64(*((uint64_t*)fixUpPtr));
+			break;
+	}
+
+	if ( reloc->r_extern() ) {
+		targetFromExternReloc(parser, src, reloc, target);
+	}
+	switch (reloc->r_type()) {
+		case RISCV_RELOC_UNSIGNED:
+			if ( reloc->r_extern() )
+				target.addend = contentValue;
+			parser.addFixups(src, ld::Fixup::kindStoreLittleEndian32, target);
+			break;
+		case RISCV_RELOC_SUBTRACTOR: {
+			const macho_relocation_info<riscv32::P>* nextReloc = &reloc[1];
+			Parser<riscv32>::TargetDesc toTarget;
+			bool useDirectBinding;
+			if ( reloc->r_pcrel() )
+				throw "RISCV_RELOC_SUBTRACTOR cannot be pc-relative";
+			if ( reloc->r_length() != 2 )
+				throw "RISCV_RELOC_SUBTRACTOR must have r_length of 2";
+			if ( !reloc->r_extern() )
+				throw "RISCV_RELOC_SUBTRACTOR must have r_extern=1";
+			if ( nextReloc->r_type() != ARM64_RELOC_UNSIGNED )
+				throw "RISCV_RELOC_SUBTRACTOR must be followed by RISCV_RELOC_UNSIGNED";
+			if ( prefixRelocAddend != 0 )
+				throw "RISCV_RELOC_ADDEND followed by RISCV_RELOC_SUBTRACTOR not supported";
+			result = true;
+			if ( nextReloc->r_pcrel() )
+				throw "RISCV_RELOC_UNSIGNED following a RISCV_RELOC_SUBTRACTOR cannot be pc-relative";
+			if ( nextReloc->r_length() != reloc->r_length() )
+				throw "RISCV_RELOC_UNSIGNED following a RISCV_RELOC_SUBTRACTOR must have same r_length";
+			if ( nextReloc->r_extern() ) {
+				const macho_nlist<P>& sym = parser.symbolFromIndex(nextReloc->r_symbolnum());
+				// use direct reference for local symbols
+				if ( ((sym.n_type() & N_TYPE) == N_SECT) && (((sym.n_type() & N_EXT) == 0) || (parser.nameFromSymbol(sym)[0] == 'L')) ) {
+					parser.findTargetFromAddressAndSectionNum(sym.n_value(), sym.n_sect(), toTarget);
+					toTarget.addend = contentValue;
+					useDirectBinding = true;
+				}
+				else {
+					toTarget.name = parser.nameFromSymbol(sym);
+					toTarget.weakImport = parser.weakImportFromSymbol(sym);
+					toTarget.addend = contentValue;
+					useDirectBinding = false;
+				}
+			}
+			else {
+				parser.findTargetFromAddressAndSectionNum(contentValue, nextReloc->r_symbolnum(), toTarget);
+				useDirectBinding = (toTarget.atom->scope() == ld::Atom::scopeTranslationUnit);
+			}
+			if ( useDirectBinding ) {
+				if ( (toTarget.atom->combine() == ld::Atom::combineByNameAndContent) || (toTarget.atom->combine() == ld::Atom::combineByNameAndReferences) )
+					parser.addFixup(src, ld::Fixup::k1of4, ld::Fixup::kindSetTargetAddress, ld::Fixup::bindingByContentBound, toTarget.atom);
+				else
+					parser.addFixup(src, ld::Fixup::k1of4, ld::Fixup::kindSetTargetAddress, toTarget.atom);
+			}
+			else
+				parser.addFixup(src, ld::Fixup::k1of4, ld::Fixup::kindSetTargetAddress, toTarget.weakImport, toTarget.name);
+			parser.addFixup(src, ld::Fixup::k2of4, ld::Fixup::kindAddAddend, toTarget.addend);
+			if ( target.atom == NULL )
+				parser.addFixup(src, ld::Fixup::k3of4, ld::Fixup::kindSubtractTargetAddress, false, target.name);
+			else
+				parser.addFixup(src, ld::Fixup::k3of4, ld::Fixup::kindSubtractTargetAddress, target.atom);
+			if ( reloc->r_length() == 2 )
+				parser.addFixup(src, ld::Fixup::k4of4, ld::Fixup::kindStoreLittleEndian32);
+			else
+				parser.addFixup(src, ld::Fixup::k4of4, ld::Fixup::kindStoreLittleEndian64);
+			break;
+		}
+		case RISCV_RELOC_BRANCH20:
+			target.addend = prefixRelocAddend;
+			parser.addFixups(src, ld::Fixup::kindStoreRISCVBranch20, target);
+			break;
+		case RISCV_RELOC_HI20:
+			target.addend = prefixRelocAddend;
+			if ( !reloc->r_extern() )
+				throw "r_extern == 0 and RISCV_RELOC_HI20 not supported";
+			if ( reloc->r_length() != 2 )
+				throw "length != 2 and RISCV_RELOC_HI20 not supported";
+			if ( reloc->r_pcrel() )
+				parser.addFixups(src, ld::Fixup::kindStoreRISCVhi20PCRel, target);
+			else
+				parser.addFixups(src, ld::Fixup::kindStoreRISCVhi20, target);
+			break;
+		case RISCV_RELOC_LO12:
+			target.addend = prefixRelocAddend;
+			if ( !reloc->r_extern() )
+				throw "r_extern == 0 and RISCV_RELOC_LO12 not supported";
+			if ( reloc->r_length() != 2 )
+				throw "length != 2 and RISCV_RELOC_LO12 not supported";
+			// Note: the imm12 in the instruction is the delta to the paired hi20 instruction
+			if ( reloc->r_pcrel() )
+				parser.addFixups(src, ld::Fixup::kindStoreRISCVlo12PCRel, target);
+			else
+				parser.addFixups(src, ld::Fixup::kindStoreRISCVlo12, target);
+			break;
+		case RISCV_RELOC_HI20_GOT:
+			target.addend = prefixRelocAddend;
+			if ( !reloc->r_extern() )
+				throw "r_extern == 0 and RISCV_RELOC_HI20_GOT not supported";
+			if ( reloc->r_length() != 2 )
+				throw "length != 2 and RISCV_RELOC_HI20_GOT not supported";
+			if ( reloc->r_pcrel() )
+				parser.addFixups(src, ld::Fixup::kindStoreRISCVhi20PCRelGOT, target);
+			else
+				parser.addFixups(src, ld::Fixup::kindStoreRISCVhi20GOT, target);
+			break;
+		case RISCV_RELOC_LO12_GOT:
+			target.addend = prefixRelocAddend;
+			if ( !reloc->r_extern() )
+				throw "r_extern == 0 and RISCV_RELOC_LO12_GOT not supported";
+			if ( reloc->r_length() != 2 )
+				throw "length != 2 and RISCV_RELOC_LO12_GOT not supported";
+			// Note: the imm12 in the instruction is the delta to the paired hi20 instruction
+			if ( reloc->r_pcrel() )
+				parser.addFixups(src, ld::Fixup::kindStoreRISCVlo12PCRelGOT, target);
+			else
+				parser.addFixups(src, ld::Fixup::kindStoreRISCVlo12GOT, target);
+			break;
+		default:
+			warning("unhandled relocation %d at address 0x%08X", reloc->r_type(), reloc->r_address());
+	}
+	return result;
+}
+#endif // SUPPORT_ARCH_riscv32
 
 template <typename A>
 bool ObjC1ClassSection<A>::addRelocFixup(class Parser<A>& parser, const macho_relocation_info<P>* reloc)
@@ -8248,41 +9339,6 @@ bool ObjC1ClassSection<x86>::addRelocFixup(class Parser<x86>& parser, const mach
 	return FixedSizeSection<x86>::addRelocFixup(parser, reloc);
 }
 
-template <>
-bool ObjC1ClassSection<ppc>::addRelocFixup(class Parser<ppc>& parser, const macho_relocation_info<ppc::P>* reloc)
-{
-	// if this is the reloc for the super class name string, add implicit reference to super class
-	if ( ((reloc->r_address() & R_SCATTERED) == 0) && (reloc->r_type() == PPC_RELOC_VANILLA) ) {
-		assert( reloc->r_length() == 2 );
-		assert( ! reloc->r_pcrel() );
-
-		const macho_section<P>* sect = this->machoSection();
-		Parser<ppc>::SourceLocation	src;
-		uint32_t srcAddr = sect->addr() + reloc->r_address();
-		src.atom = this->findAtomByAddress(srcAddr);
-		src.offsetInAtom = srcAddr - src.atom->objectAddress();
-		if ( src.offsetInAtom == 4 ) {
-			Parser<ppc>::TargetDesc		stringTarget;
-			const uint8_t* fixUpPtr = file().fileContent() + sect->offset() + reloc->r_address();
-			uint32_t contentValue = BigEndian::get32(*((uint32_t*)fixUpPtr));
-			parser.findTargetFromAddressAndSectionNum(contentValue, reloc->r_symbolnum(), stringTarget);
-
-			assert(stringTarget.atom != NULL);
-			assert(stringTarget.atom->contentType() == ld::Atom::typeCString);
-			const char* superClassBaseName = (char*)stringTarget.atom->rawContentPointer();
-			char* superClassName = new char[strlen(superClassBaseName) + 20];
-			strcpy(superClassName, ".objc_class_name_");
-			strcat(superClassName, superClassBaseName);
-
-			parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindSetTargetAddress, false, superClassName);
-		}
-	}
-
-	// inherited
-	return FixedSizeSection<ppc>::addRelocFixup(parser, reloc);
-}
-
-
 
 
 template <typename A>
@@ -8295,38 +9351,6 @@ bool Objc1ClassReferences<A>::addRelocFixup(class Parser<A>& parser, const macho
 	return false;
 }
 
-
-template <>
-bool Objc1ClassReferences<ppc>::addRelocFixup(class Parser<ppc>& parser, const macho_relocation_info<ppc::P>* reloc)
-{
-	// add implict class refs, fixups not usable yet, so look at relocations
-	assert( (reloc->r_address() & R_SCATTERED) == 0 );
-	assert( reloc->r_type() == PPC_RELOC_VANILLA );
-	assert( reloc->r_length() == 2 );
-	assert( ! reloc->r_pcrel() );
-
-	const macho_section<P>* sect = this->machoSection();
-	Parser<ppc>::SourceLocation	src;
-	uint32_t srcAddr = sect->addr() + reloc->r_address();
-	src.atom = this->findAtomByAddress(srcAddr);
-	src.offsetInAtom = srcAddr - src.atom->objectAddress();
-	Parser<ppc>::TargetDesc		stringTarget;
-	const uint8_t* fixUpPtr = file().fileContent() + sect->offset() + reloc->r_address();
-	uint32_t contentValue = BigEndian::get32(*((uint32_t*)fixUpPtr));
-	parser.findTargetFromAddressAndSectionNum(contentValue, reloc->r_symbolnum(), stringTarget);
-
-	assert(stringTarget.atom != NULL);
-	assert(stringTarget.atom->contentType() == ld::Atom::typeCString);
-	const char* baseClassName = (char*)stringTarget.atom->rawContentPointer();
-	char* objcClassName = new char[strlen(baseClassName) + 20];
-	strcpy(objcClassName, ".objc_class_name_");
-	strcat(objcClassName, baseClassName);
-
-	parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindSetTargetAddress, false, objcClassName);
-
-	// inherited
-	return PointerToCStringSection<ppc>::addRelocFixup(parser, reloc);
-}
 
 
 template <>
@@ -8423,6 +9447,67 @@ void Section<arm64>::addLOH(class Parser<arm64>& parser, int kind, int count, co
 }
 #endif
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void Section<arm64_32>::addLOH(class Parser<arm64_32>& parser, int kind, int count, const uint64_t addrs[]) {
+	switch (kind) {
+		case LOH_ARM64_ADRP_ADRP:
+		case LOH_ARM64_ADRP_LDR:
+		case LOH_ARM64_ADRP_ADD:
+		case LOH_ARM64_ADRP_LDR_GOT:
+			if ( count != 2 )
+				warning("arm64 Linker Optimiztion Hint %d has wrong number of arguments", kind);
+			break;
+		case LOH_ARM64_ADRP_ADD_LDR:
+		case LOH_ARM64_ADRP_LDR_GOT_LDR:
+		case LOH_ARM64_ADRP_ADD_STR:
+		case LOH_ARM64_ADRP_LDR_GOT_STR:
+			if ( count != 3 )
+				warning("arm64 Linker Optimiztion Hint %d has wrong number of arguments", kind);
+	}
+	
+	// pick lowest address in tuple for use as offsetInAtom
+	uint64_t lowestAddress = addrs[0];
+	for(int i=1; i < count; ++i) {
+		if ( addrs[i] < lowestAddress )
+			lowestAddress = addrs[i];
+	}
+	// verify all other address are in same atom
+	Atom<arm64_32>* inAtom = parser.findAtomByAddress(lowestAddress);
+	const uint64_t atomStartAddr = inAtom->objectAddress();
+	const uint64_t atomEndAddr = atomStartAddr + inAtom->size();
+	for(int i=0; i < count; ++i) {
+		if ( (addrs[i] < atomStartAddr) || (addrs[i] >= atomEndAddr) ) {
+			warning("arm64 Linker Optimiztion Hint addresses are not in same atom: 0x%08llX and 0x%08llX",
+				lowestAddress, addrs[i]);
+			return; // skip this LOH
+		}
+		if ( (addrs[i] & 0x3) != 0 ) {
+			warning("arm64 Linker Optimiztion Hint address is not 4-byte aligned: 0x%08llX", addrs[i]);
+			return; // skip this LOH
+		}
+		if ( (addrs[i] - lowestAddress) > 0xFFFF ) {
+			if ( parser.verboseOptimizationHints() ) {
+				warning("arm64 Linker Optimiztion Hint addresses are too far apart: 0x%08llX and 0x%08llX",
+					lowestAddress, addrs[i]);
+			}
+			return; // skip this LOH
+		}
+	}
+	
+	// encoded kind, count, and address deltas in 64-bit addend 
+	ld::Fixup::LOH_arm64 extra;
+	extra.addend = 0;
+	extra.info.kind = kind;
+	extra.info.count = count-1;
+	extra.info.delta1 = (addrs[0] - lowestAddress) >> 2;
+	extra.info.delta2 = (count > 1) ? ((addrs[1] - lowestAddress) >> 2) : 0;
+	extra.info.delta3 = (count > 2) ? ((addrs[2] - lowestAddress) >> 2) : 0;
+	extra.info.delta4 = (count > 3) ? ((addrs[3] - lowestAddress) >> 2) : 0;
+	typename Parser<arm64_32>::SourceLocation src(inAtom, lowestAddress- inAtom->objectAddress());
+	parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindLinkerOptimizationHint, extra.addend);
+}
+#endif
 
 template <typename A>
 void Section<A>::addLOH(class Parser<A>& parser, int kind, int count, const uint64_t addrs[]) {
@@ -8446,14 +9531,22 @@ void Section<A>::makeFixups(class Parser<A>& parser, const struct Parser<A>::CFI
 			throwf("in section %s,%s reloc %u: %s", sect->segname(), Section<A>::makeSectionName(sect), r, msg);
 		}
 	}
-	
+
 	// add follow-on fixups if .o file is missing .subsections_via_symbols
 	if ( this->addFollowOnFixups() ) {
 		Atom<A>* end = &_endAtoms[-1];
 		for(Atom<A>* p = _beginAtoms; p < end; ++p) {
 			typename Parser<A>::SourceLocation src(p, 0);
 			Atom<A>* nextAtom = &p[1];
-			parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindNoneFollowOn, nextAtom);
+			if ( (strncmp(p->section().sectionName(), "__objc_", 7) == 0) && (strcmp(p->section().segmentName(), "__DATA") == 0) ) {
+				// <rdar://problem/58990312> don't chain objc structures when subsections_via_symbols is missing
+			}
+			else if ( p->contentType() == ld::Atom::typeInitializerPointers ) {
+				// <rdar://problem/69601577> don't chain initialzer pointers
+			}
+			else {
+				parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindNoneFollowOn, nextAtom);
+			}
 		}
 	}
 	else if ( this->type() == ld::Section::typeCode ) {
@@ -8467,23 +9560,33 @@ void Section<A>::makeFixups(class Parser<A>& parser, const struct Parser<A>::CFI
 			}
 		}
 	}
-	if ( !this->_altEntries.empty() && !this->addFollowOnFixups() ) {
-		if ( _altEntries.count(_beginAtoms) != 0 ) 
-			warning("N_ALT_ENTRY bit set on first atom in section %s/%s", sect->segname(), Section<A>::makeSectionName(sect));
 
-		Atom<A>* end = &_endAtoms[-1];
-		for(Atom<A>* p = _beginAtoms; p < end; ++p) {
-			Atom<A>* nextAtom = &p[1];
+	// <rdar://problem/55562820> all alt_entries need to be chained together from start atom (with kindNoneFollowOn),
+	// and each alt_entry has a kindNoneGroupSubordinate pointing to start atom
+	if ( !this->_altEntries.empty() && !this->addFollowOnFixups() ) {
+		if ( _altEntries.count(_beginAtoms) != 0 )
+			throwf("N_ALT_ENTRY bit set on first atom in section %s/%s", sect->segname(), Section<A>::makeSectionName(sect));
+		Atom<A>* nonAltAtom = nullptr;
+		for (Atom<A>* p = _beginAtoms; p < _endAtoms; ++p) {
 			// <rdar://problem/22960070> support alt_entry aliases (alias process already added followOn, don't repeat)
-			if ( (_altEntries.count(nextAtom) != 0) && (p->_objAddress != nextAtom->_objAddress) ) {
-				typename Parser<A>::SourceLocation src(p, 0);
-				parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindNoneFollowOn, nextAtom);
-				typename Parser<A>::SourceLocation src2(nextAtom, 0);
-				parser.addFixup(src2, ld::Fixup::k1of1, ld::Fixup::kindNoneGroupSubordinate, p);
+			if ( _altEntries.count(p) == 0 ) {
+				nonAltAtom = p;
+			}
+			else {
+				// set this atom as follow-on of previous atom
+				Atom<A>* prevAtom = &p[-1];
+
+				if ( !prevAtom->isAlias() ) {
+					typename Parser<A>::SourceLocation src(prevAtom, 0);
+					parser.addFixup(src, ld::Fixup::k1of1, ld::Fixup::kindNoneFollowOn, p);
+				}
+				//	make this add a member of group of atoms started with non-alt atom
+				typename Parser<A>::SourceLocation src2(p, 0);
+				parser.addFixup(src2, ld::Fixup::k1of1, ld::Fixup::kindNoneGroupSubordinate, nonAltAtom);
 			}
 		}
 	}
-	
+
 	// <rdar://problem/9218847> track data-in-code
 	if ( parser.hasDataInCodeLabels() && (this->type() == ld::Section::typeCode) ) {
 		for (uint32_t i=0; i < parser.symbolCount(); ++i) {
@@ -8645,15 +9748,20 @@ ld::relocatable::File* parse(const uint8_t* fileContent, uint64_t fileLength,
 				return mach_o::relocatable::Parser<arm64>::parse(fileContent, fileLength, path, modTime, ordinal, opts);
 			break;
 #endif
-		case CPU_TYPE_POWERPC:
-			if ( mach_o::relocatable::Parser<ppc>::validFile(fileContent) )
-				return mach_o::relocatable::Parser<ppc>::parse(fileContent, fileLength, path, modTime, ordinal, opts);
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			if ( mach_o::relocatable::Parser<arm64_32>::validFile(fileContent, opts.objSubtypeMustMatch, opts.subType) )
+				return mach_o::relocatable::Parser<arm64_32>::parse(fileContent, fileLength, path, modTime, ordinal, opts);
 			break;
-		case CPU_TYPE_POWERPC64:
-			if ( mach_o::relocatable::Parser<ppc64>::validFile(fileContent) )
-				return mach_o::relocatable::Parser<ppc64>::parse(fileContent, fileLength, path, modTime, ordinal, opts);
+#endif
+#if SUPPORT_ARCH_riscv32
+		case CPU_TYPE_RISCV32:
+			if ( mach_o::relocatable::Parser<riscv32>::validFile(fileContent, opts.objSubtypeMustMatch, opts.subType) )
+				return mach_o::relocatable::Parser<riscv32>::parse(fileContent, fileLength, path, modTime, ordinal, opts);
 			break;
+#endif
 	}
+
 	return NULL;
 }
 
@@ -8671,10 +9779,14 @@ bool isObjectFile(const uint8_t* fileContent, uint64_t fileLength, const ParserO
 			return ( mach_o::relocatable::Parser<arm>::validFile(fileContent, opts.objSubtypeMustMatch, opts.subType) );
 		case CPU_TYPE_ARM64:
 			return ( mach_o::relocatable::Parser<arm64>::validFile(fileContent, opts.objSubtypeMustMatch, opts.subType) );
-		case CPU_TYPE_POWERPC:
-			return ( mach_o::relocatable::Parser<ppc>::validFile(fileContent) );
-		case CPU_TYPE_POWERPC64:
-			return ( mach_o::relocatable::Parser<ppc64>::validFile(fileContent) );
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			return ( mach_o::relocatable::Parser<arm64_32>::validFile(fileContent, opts.objSubtypeMustMatch, opts.subType) );
+#endif
+#if SUPPORT_ARCH_riscv32
+		case CPU_TYPE_RISCV32:
+			return ( mach_o::relocatable::Parser<riscv32>::validFile(fileContent, opts.objSubtypeMustMatch, opts.subType) );
+#endif
 	}
 	return false;
 }
@@ -8682,50 +9794,54 @@ bool isObjectFile(const uint8_t* fileContent, uint64_t fileLength, const ParserO
 //
 // used by linker to infer architecture when no -arch is on command line
 //
-bool isObjectFile(const uint8_t* fileContent, uint64_t fileLength, cpu_type_t* result, cpu_subtype_t* subResult, ld::Platform* platform, uint32_t* minOsVers)
+bool isObjectFile(const uint8_t* fileContent, uint64_t fileLength, cpu_type_t* result, cpu_subtype_t* subResult, ld::VersionSet& platformsFound)
 {
 	if ( mach_o::relocatable::Parser<x86_64>::validFile(fileContent) ) {
 		*result = CPU_TYPE_X86_64;
 		const macho_header<Pointer64<LittleEndian> >* header = (const macho_header<Pointer64<LittleEndian> >*)fileContent;
 		*subResult = header->cpusubtype();
-		*platform = Parser<x86_64>::findPlatform(header, fileLength, minOsVers);
+		Parser<x86_64>::findPlatforms(header, fileLength, platformsFound);
 		return true;
 	}
 	if ( mach_o::relocatable::Parser<x86>::validFile(fileContent) ) {
 		const macho_header<Pointer32<LittleEndian> >* header = (const macho_header<Pointer32<LittleEndian> >*)fileContent;
 		*result = CPU_TYPE_I386;
 		*subResult = CPU_SUBTYPE_X86_ALL;
-		*platform = Parser<x86>::findPlatform(header, fileLength, minOsVers);
+		Parser<x86>::findPlatforms(header, fileLength, platformsFound);
 		return true;
 	}
 	if ( mach_o::relocatable::Parser<arm>::validFile(fileContent, false, 0) ) {
 		const macho_header<Pointer32<LittleEndian> >* header = (const macho_header<Pointer32<LittleEndian> >*)fileContent;
 		*result = CPU_TYPE_ARM;
 		*subResult = header->cpusubtype();
-		*platform = Parser<arm>::findPlatform(header, fileLength, minOsVers);
+		Parser<arm>::findPlatforms(header, fileLength, platformsFound);
 		return true;
 	}
 	if ( mach_o::relocatable::Parser<arm64>::validFile(fileContent, false, 0) ) {
 		const macho_header<Pointer64<LittleEndian> >* header = (const macho_header<Pointer64<LittleEndian> >*)fileContent;
 		*result = CPU_TYPE_ARM64;
 		*subResult = header->cpusubtype();
-		*platform = Parser<arm64>::findPlatform(header, fileLength, minOsVers);
+		Parser<arm64>::findPlatforms(header, fileLength, platformsFound);
 		return true;
 	}
-	if ( mach_o::relocatable::Parser<ppc>::validFile(fileContent) ) {
-		const macho_header<Pointer32<BigEndian> >* header = (const macho_header<Pointer32<BigEndian> >*)fileContent;
-		*result = CPU_TYPE_POWERPC;
-		*subResult = header->cpusubtype();
-		*platform = Parser<ppc>::findPlatform(header, fileLength, minOsVers);
+#if SUPPORT_ARCH_arm64_32
+	if ( mach_o::relocatable::Parser<arm64_32>::validFile(fileContent, false, 0) ) {
+		const macho_header<Pointer32<LittleEndian> >* header = (const macho_header<Pointer32<LittleEndian> >*)fileContent;
+		*result = CPU_TYPE_ARM64_32;
+		*subResult = CPU_SUBTYPE_ARM64_32_V8;
+		Parser<arm64_32>::findPlatforms(header, fileLength, platformsFound);
 		return true;
 	}
-	if ( mach_o::relocatable::Parser<ppc64>::validFile(fileContent) ) {
-		const macho_header<Pointer64<BigEndian> >* header = (const macho_header<Pointer64<BigEndian> >*)fileContent;
-		*result = CPU_TYPE_POWERPC64;
-		*subResult = CPU_SUBTYPE_POWERPC_ALL;
-		*platform = Parser<ppc64>::findPlatform(header, fileLength, minOsVers);
+#endif
+#if SUPPORT_ARCH_riscv32
+	if ( mach_o::relocatable::Parser<riscv32>::validFile(fileContent, false, 0) ) {
+		const macho_header<Pointer32<LittleEndian> >* header = (const macho_header<Pointer32<LittleEndian> >*)fileContent;
+		*result = CPU_TYPE_RISCV32;
+		*subResult = CPU_SUBTYPE_RISCV32_ALL;
+		Parser<riscv32>::findPlatforms(header, fileLength, platformsFound);
 		return true;
 	}
+#endif
 	return false;
 }					
 
@@ -8748,12 +9864,16 @@ const char* archName(const uint8_t* fileContent)
 		return mach_o::relocatable::Parser<arm64>::fileKind(fileContent);
 	}
 #endif
-	if ( mach_o::relocatable::Parser<ppc>::validFile(fileContent) ) {
-		return mach_o::relocatable::Parser<ppc>::fileKind(fileContent);
+#if SUPPORT_ARCH_arm64_32
+	if ( mach_o::relocatable::Parser<arm64_32>::validFile(fileContent, false, 0) ) {
+		return mach_o::relocatable::Parser<arm64_32>::fileKind(fileContent);
 	}
-	if ( mach_o::relocatable::Parser<ppc64>::validFile(fileContent) ) {
-		return mach_o::relocatable::Parser<ppc64>::fileKind(fileContent);
+#endif
+#if SUPPORT_ARCH_riscv32
+	if ( mach_o::relocatable::Parser<riscv32>::validFile(fileContent, false, 0) ) {
+		return mach_o::relocatable::Parser<riscv32>::fileKind(fileContent);
 	}
+#endif
 	return NULL;
 }
 
@@ -8774,6 +9894,11 @@ bool hasObjC2Categories(const uint8_t* fileContent)
 #if SUPPORT_ARCH_arm64
     else if ( mach_o::relocatable::Parser<arm64>::validFile(fileContent, false, 0) ) {
         return mach_o::relocatable::Parser<arm64>::hasObjC2Categories(fileContent);
+    }
+#endif
+#if SUPPORT_ARCH_arm64_32
+    else if ( mach_o::relocatable::Parser<arm64_32>::validFile(fileContent, false, 0) ) {
+        return mach_o::relocatable::Parser<arm64_32>::hasObjC2Categories(fileContent);
     }
 #endif
 	return false;
@@ -8807,6 +9932,16 @@ bool getNonLocalSymbols(const uint8_t* fileContent, std::vector<const char*> &sy
 #if SUPPORT_ARCH_arm64
 	else if ( mach_o::relocatable::Parser<arm64>::validFile(fileContent, false, 0) ) {
 		return mach_o::relocatable::Parser<arm64>::getNonLocalSymbols(fileContent, syms);
+	}
+#endif
+#if SUPPORT_ARCH_arm64_32
+	else if ( mach_o::relocatable::Parser<arm64_32>::validFile(fileContent, false, 0) ) {
+		return mach_o::relocatable::Parser<arm64_32>::getNonLocalSymbols(fileContent, syms);
+	}
+#endif
+#if SUPPORT_ARCH_riscv32
+	else if ( mach_o::relocatable::Parser<riscv32>::validFile(fileContent, false, 0) ) {
+		return mach_o::relocatable::Parser<riscv32>::getNonLocalSymbols(fileContent, syms);
 	}
 #endif
 	return false;

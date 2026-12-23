@@ -750,6 +750,7 @@ void dumper::dumpFixup(const ld::Fixup* ref)
 		case ld::Fixup::kindStoreBigEndian64:
 			printf(", then store 64-bit big endian");
 			break;
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case ld::Fixup::kindStorePPCBranch24:
 			printf(", then store as PPC branch24");
 			break;
@@ -777,6 +778,7 @@ void dumper::dumpFixup(const ld::Fixup* ref)
 		case ld::Fixup::kindStorePPCAbsHigh16:
 			printf(", then store as PPC high16 abs, no carry");
 			break;
+#endif // SUPPORT_ARCH_ppc
 		case ld::Fixup::kindStoreX86BranchPCRel8:
 			printf(", then store as x86 8-bit pcrel branch");
 			break;
@@ -884,6 +886,11 @@ void dumper::dumpFixup(const ld::Fixup* ref)
 			printf(", then store as 32-bit delta to GOT entry");
 			break;
 #endif
+#if SUPPORT_ARCH_arm64_32
+		case ld::Fixup::kindStoreARM64PointerToGOT32:
+			printf(", then store as 32-bit pointer to GOT entry");
+			break;
+#endif
 		case ld::Fixup::kindDtraceExtra:
 			printf("dtrace static probe extra info");
 			break;
@@ -893,12 +900,14 @@ void dumper::dumpFixup(const ld::Fixup* ref)
 		case ld::Fixup::kindStoreX86DtraceIsEnableSiteClear:
 			printf("x86 dtrace static is-enabled site");
 			break;
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case ld::Fixup::kindStorePPCDtraceCallSiteNop:
 			printf("ppc dtrace static probe site");
 			break;
 		case ld::Fixup::kindStorePPCDtraceIsEnableSiteClear:
 			printf("ppc dtrace static is-enabled site");
 			break;
+#endif // SUPPORT_ARCH_ppc
 		case ld::Fixup::kindStoreARMDtraceCallSiteNop:
 			printf("ARM dtrace static probe site");
 			break;
@@ -1031,9 +1040,11 @@ void dumper::dumpFixup(const ld::Fixup* ref)
 		case ld::Fixup::kindStoreTargetAddressARMLoad12:
 			printf("ARM store 12-bit pc-rel branch to %s", referenceTargetAtomName(ref));
 			break;
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case ld::Fixup::kindStoreTargetAddressPPCBranch24:
 			printf("PowerPC store 24-bit pc-rel load of %s", referenceTargetAtomName(ref));
 			break;
+#endif // SUPPORT_ARCH_ppc
 		case ld::Fixup::kindSetTargetTLVTemplateOffset:
 		case ld::Fixup::kindSetTargetTLVTemplateOffsetLittleEndian32:
 		case ld::Fixup::kindSetTargetTLVTemplateOffsetLittleEndian64:
@@ -1048,6 +1059,9 @@ void dumper::dumpFixup(const ld::Fixup* ref)
 			break;
 		case ld::Fixup::kindStoreTargetAddressARM64PageOff12:
 			printf("ARM64 store 12-bit page offset of %s", referenceTargetAtomName(ref));
+			break;
+		case ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad:
+			printf("ARM64 store 12-bit page offset of %s, then convert add to load", referenceTargetAtomName(ref));
 			break;
 		case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPage21:
 			printf("ARM64 store 21-bit pcrel ADRP to GOT for %s", referenceTargetAtomName(ref));
@@ -1074,11 +1088,53 @@ void dumper::dumpFixup(const ld::Fixup* ref)
 			printf("ARM64 store 12-bit page offset of lea for TLV of %s", referenceTargetAtomName(ref));
 			break;
 #endif
+#if SUPPORT_ARCH_arm64e
+		case ld::Fixup::kindSetAuthData:
+			printf("(addrDiv=%d, diversity=0X%04X, key=%d) ", ref->u.authData.hasAddressDiversity, ref->u.authData.discriminator, ref->u.authData.key);
+			break;
+		case ld::Fixup::kindStoreLittleEndianAuth64:
+			printf(", then store auth 64-bit little endian");
+			break;
+		case ld::Fixup::kindStoreTargetAddressLittleEndianAuth64:
+			printf("store auth 64-bit little endian address of %s", referenceTargetAtomName(ref));
+			break;
+#endif
+#if SUPPORT_ARCH_riscv32
+		case ld::Fixup::kindStoreRISCVBranch20:
+			printf(", then store as RISC-V 20-bit pcrel branch");
+			break;
+		case ld::Fixup::kindStoreRISCVhi20:
+			printf(", then store as RISC-V hi20 absolute reference");
+			break;
+		case ld::Fixup::kindStoreRISCVlo12:
+			printf(", then store as RISC-V lo20 absolute reference ");
+			break;
+		case ld::Fixup::kindStoreRISCVhi20GOT:
+			printf(", then store as RISC-V hi20 absolute reference to GOT");
+			break;
+		case ld::Fixup::kindStoreRISCVlo12GOT:
+			printf(", then store as RISC-V lo20 absolute reference to GOT");
+			break;
+		case ld::Fixup::kindStoreRISCVhi20PCRel:
+			printf(", then store as RISC-V hi20 pc-rel reference");
+			break;
+		case ld::Fixup::kindStoreRISCVlo12PCRel:
+			printf(", then store as RISC-V lo20 pc-rel reference");
+			break;
+		case ld::Fixup::kindStoreRISCVhi20PCRelGOT:
+			printf(", then store as RISC-V hi20 pc-rel reference to GOT");
+			break;
+		case ld::Fixup::kindStoreRISCVlo12PCRelGOT:
+			printf(", then store as RISC-V lo20 pc-rel reference to GOT");
+			break;
+#endif // SUPPORT_ARCH_riscv32
+
 		//default:
 		//	printf("unknown fixup");
 		//	break;
 	}
 }
+
 
 uint64_t dumper::addressOfFirstAtomInSection(const ld::Section& sect)
 {
@@ -1287,6 +1343,9 @@ static ld::relocatable::File* createReader(const char* path)
 			}
 		}
 	}
+	else if ( (mh->magic == MH_MAGIC) || (mh->magic == MH_MAGIC_64) ) {
+		sPreferredArch = mh->cputype;
+	}
 
 	mach_o::relocatable::ParserOptions objOpts;
 	objOpts.architecture		= sPreferredArch;
@@ -1301,15 +1360,16 @@ static ld::relocatable::File* createReader(const char* path)
 	objOpts.supportsAuthenticatedPointers = true;
 #endif
 	objOpts.subType				= sPreferredSubArch;
-	objOpts.treateBitcodeAsData  = false;
+	objOpts.treateBitcodeAsData = false;
 	objOpts.usingBitcode		= true;
+	objOpts.forceHidden			= false;
+	objOpts.avoidMisalignedPointers = false;
 #if 1
 	if ( ! foundFatSlice ) {
 		cpu_type_t archOfObj;
 		cpu_subtype_t subArchOfObj;
-		ld::Platform platform;
-		uint32_t minOS;
-		if ( mach_o::relocatable::isObjectFile(p, fileLen, &archOfObj, &subArchOfObj, &platform, &minOS) ) {
+		ld::VersionSet platformsFound;
+		if ( mach_o::relocatable::isObjectFile(p, fileLen, &archOfObj, &subArchOfObj, platformsFound) ) {
 			objOpts.architecture = archOfObj;
 			objOpts.subType = subArchOfObj;
 		}
@@ -1320,10 +1380,12 @@ static ld::relocatable::File* createReader(const char* path)
 		return objResult;
 
 #ifdef LTO_SUPPORT
+#if 0
 	// see if it is an llvm object file
 	objResult = lto::parse(p, fileLen, path, stat_buf.st_mtime, ld::File::Ordinal::NullOrdinal(), sPreferredArch, sPreferredSubArch, false, true);
 	if ( objResult != NULL ) 
 		return objResult;
+#endif 
 #endif /* LTO_SUPPORT */
 
 	throwf("not a mach-o object file: %s", path);
@@ -1344,7 +1406,7 @@ usage()
 	fprintf(stderr, "ObjectDump options:\n"
 			"\t-no_content\tdon't dump contents\n"
 			"\t-no_section\tdon't dump section name\n"
-			"\t-no_defintion\tdon't dump definition kind\n"
+			"\t-no_definition\tdon't dump definition kind\n"
 			"\t-no_combine\tdon't dump combine mode\n"
 			"\t-stabs\t\tdump stabs\n"
 			"\t-arch aaa\tonly dump info about arch aaa\n"
@@ -1397,8 +1459,7 @@ int main(int argc, const char* argv[])
 					for (const ArchInfo* t=archInfoArray; t->archName != NULL; ++t) {
 						if ( strcmp(t->archName,archName) == 0 ) {
 							sPreferredArch = t->cpuType;
-							if ( t->isSubType )
-								sPreferredSubArch = t->cpuSubType;
+							sPreferredSubArch = t->cpuSubType;
 							found = true;
 						}
 					}

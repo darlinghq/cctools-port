@@ -44,23 +44,31 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/fat.h>
+#include <dispatch/dispatch.h>
+#include <os/lock_private.h>
+#if defined(__APPLE__) && __has_include(<corecrypto/ccsha2.h>) // ld64-port
+extern "C" {
+    #include <corecrypto/ccsha2.h>
+}
+#else
+#include "compat_corecrypto.h"
+#endif
 
 #include <string>
-#include <map>
-#include <set>
 #include <string>
-#include <vector>
 #include <list>
 #include <algorithm>
-#include <unordered_set>
 #include <utility>
 #include <iostream>
 #include <fstream>
 
 #include <CommonCrypto/CommonDigest.h>
 #include <AvailabilityMacros.h>
+#if defined(__APPLE__) && __has_include(<System/machine/cpu_capabilities.h>) // ld64-port
+#include <System/machine/cpu_capabilities.h>
+#endif
 
-#include "MachOTrie.hpp"
+#include "ExportsTrie.h"
 
 #include "Options.h"
 
@@ -69,6 +77,8 @@
 #include "HeaderAndLoadCommands.hpp"
 #include "LinkEdit.hpp"
 #include "LinkEditClassic.hpp"
+#include "generic_dylib_file.hpp"
+#include "Containers.h"
 
 namespace ld {
 namespace tool {
@@ -78,10 +88,11 @@ uint32_t sAdrpNoped = 0;
 uint32_t sAdrpNotNoped = 0;
 
 
-OutputFile::OutputFile(const Options& opts) 
+
+OutputFile::OutputFile(const Options& opts, ld::Internal& state) 
 	:
-		usesWeakExternalSymbols(false), overridesWeakExternalSymbols(false), 
-		_noReExportedDylibs(false), pieDisabled(false), hasDataInCode(false), 
+		usesWeakExternalSymbols(false), overridesWeakExternalSymbols(false), reExportsWeakDefSymbols(false),
+		_noReExportedDylibs(false), pieDisabled(false),  
 		headerAndLoadCommandsSection(NULL),
 		rebaseSection(NULL), bindingSection(NULL), weakBindingSection(NULL), 
 		lazyBindingSection(NULL), exportSection(NULL), 
@@ -91,21 +102,22 @@ OutputFile::OutputFile(const Options& opts)
 		localRelocationsSection(NULL), externalRelocationsSection(NULL), 
 		sectionRelocationsSection(NULL), 
 		indirectSymbolTableSection(NULL),
-		threadedPageStartsSection(NULL),
+		threadedPageStartsSection(NULL), codeSignatureSection(NULL),
 		_options(opts),
-		_hasDyldInfo(opts.makeCompressedDyldInfo()),
-		_hasExportsTrie(opts.makeChainedFixups() && _options.dyldLoadsOutput()),
-		_hasChainedFixups(opts.makeChainedFixups() && _options.dyldLoadsOutput()),
+		_hasDyldInfo(opts.makeCompressedDyldInfo() || state.cantUseChainedFixups),
+		_hasExportsTrie(opts.makeChainedFixups() && !state.cantUseChainedFixups && _options.dyldLoadsOutput()),
+		_hasChainedFixups(opts.makeChainedFixups() && _options.outputSlidable() && (!_options.dyldOrKernelLoadsOutput() || !state.cantUseChainedFixups) ),
 		_hasThreadedPageStarts(opts.makeThreadedStartsSection()),
 		_hasSymbolTable(true),
 		_hasSectionRelocations(opts.outputKind() == Options::kObjectFile),
-		_hasSplitSegInfo(opts.sharedRegionEligible()),
+		_hasSplitSegInfo(opts.sharedRegionEligible() || opts.emitSharedRegionMarker()),
 		_hasFunctionStartsInfo(opts.addFunctionStarts()),
 		_hasDataInCodeInfo(opts.addDataInCodeInfo()),
 		_hasDynamicSymbolTable(true),
-		_hasLocalRelocations(!opts.makeCompressedDyldInfo() && !opts.makeThreadedStartsSection()),
-		_hasExternalRelocations(!opts.makeCompressedDyldInfo() && !opts.makeThreadedStartsSection()),
+		_hasLocalRelocations(!_hasDyldInfo && !_hasChainedFixups && !opts.makeThreadedStartsSection() && !_options.makeRebaseSection()),
+		_hasExternalRelocations(!_hasDyldInfo && !_hasChainedFixups && !opts.makeThreadedStartsSection()),
 		_hasOptimizationHints(opts.outputKind() == Options::kObjectFile),
+		_hasCodeSignature(opts.adHocSign()),
 		_encryptedTEXTstartOffset(0),
 		_encryptedTEXTendOffset(0),
 		_localSymbolsStartIndex(0),
@@ -127,7 +139,9 @@ OutputFile::OutputFile(const Options& opts)
 		_splitSegInfoAtom(NULL),
 		_functionStartsAtom(NULL),
 		_dataInCodeAtom(NULL),
-		_optimizationHintsAtom(NULL)
+		_optimizationHintsAtom(NULL),
+		_chainedInfoAtom(NULL),
+		_codeSignatureAtom(NULL)
 {
 }
 
@@ -140,8 +154,8 @@ void OutputFile::dumpAtomsBySection(ld::Internal& state, bool printAtoms)
 				(*it)->address, (*it)->size, (*it)->alignment, (*it)->fileOffset);
 		if ( printAtoms ) {
 			std::vector<const ld::Atom*>& atoms = (*it)->atoms;
-			for (std::vector<const ld::Atom*>::iterator ait = atoms.begin(); ait != atoms.end(); ++ait) {
-				fprintf(stderr, "   %p (0x%04llX) %s\n", *ait, (*ait)->size(), (*ait)->name());
+			for (const ld::Atom* atom : atoms) {
+				fprintf(stderr, "   %p (size=0x%04llX) %s from %s\n", atom, atom->size(), atom->name(), atom->safeFilePath());
 			}
 		}
 	}
@@ -159,14 +173,7 @@ void OutputFile::write(ld::Internal& state)
 	this->setLoadCommandsPadding(state);
 	_fileSize = state.assignFileOffsets();
 	this->assignAtomAddresses(state);
-	this->synthesizeDebugNotes(state);
-	this->buildSymbolTable(state);
-	this->generateLinkEditInfo(state);
-	if ( _options.sharedRegionEncodingV2() )
-		this->makeSplitSegInfoV2(state);
-	else
-		this->makeSplitSegInfo(state);
-	this->buildChainedFixupInfo(state);
+	this->buildLINKEDITContent(state);
 	this->updateLINKEDITAddresses(state);
 	//this->dumpAtomsBySection(state, false);
 	this->writeOutputFile(state);
@@ -204,6 +211,7 @@ void OutputFile::assignAtomAddresses(ld::Internal& state)
 {
 	const bool log = false;
 	if ( log ) fprintf(stderr, "assignAtomAddresses()\n");
+	uint64_t lastAddress = 0;
 	for (std::vector<ld::Internal::FinalSection*>::iterator sit = state.sections.begin(); sit != state.sections.end(); ++sit) {
 		ld::Internal::FinalSection* sect = *sit;
 		if ( log ) fprintf(stderr, "  section=%s/%s\n", sect->segmentName(), sect->sectionName());
@@ -223,89 +231,21 @@ void OutputFile::assignAtomAddresses(ld::Internal& state)
 					break;
 				default:
 					(const_cast<ld::Atom*>(atom))->setSectionStartAddress(sect->address);
+					lastAddress = atom->finalAddress() + atom->size();
 					if ( log ) fprintf(stderr, "    atom=%p, addr=0x%08llX, name=%s\n", atom, atom->finalAddress(), atom->name());
 					break;
 			}
 		}
 	}
+
+	// remember largest legal rebase target
+	uint64_t maxRebaseAddress = (lastAddress - _options.baseAddress() + 0x00100000-1) & -0x00100000; // align to 1MB
+	_chainedFixupBinds.setMaxRebase(maxRebaseAddress);
+
 }
 
 void OutputFile::updateLINKEDITAddresses(ld::Internal& state)
 {
-	if ( _options.makeChainedFixups() && _options.dyldLoadsOutput() ) {
-		assert(_exportInfoAtom != NULL);
-		_exportInfoAtom->encode();
-
-		assert(_chainedInfoAtom != NULL);
-		_chainedInfoAtom->encode();
-	}
-	else if ( _options.makeCompressedDyldInfo() ) {
-		// build dylb rebasing info  
-		assert(_rebasingInfoAtom != NULL);
-		_rebasingInfoAtom->encode();
-		
-		// build dyld binding info  
-		assert(_bindingInfoAtom != NULL);
-		_bindingInfoAtom->encode();
-		
-		// build dyld lazy binding info  
-		assert(_lazyBindingInfoAtom != NULL);
-		_lazyBindingInfoAtom->encode();
-		
-		// build dyld weak binding info  
-		assert(_weakBindingInfoAtom != NULL);
-		_weakBindingInfoAtom->encode();
-		
-		// build dyld export info  
-		assert(_exportInfoAtom != NULL);
-		_exportInfoAtom->encode();
-	}
-	
-	if ( _options.sharedRegionEligible() ) {
-		// build split seg info  
-		assert(_splitSegInfoAtom != NULL);
-		_splitSegInfoAtom->encode();
-	}
-
-	if ( _options.addFunctionStarts() ) {
-		// build function starts info  
-		assert(_functionStartsAtom != NULL);
-		_functionStartsAtom->encode();
-	}
-
-	if ( _options.addDataInCodeInfo() ) {
-		// build data-in-code info  
-		assert(_dataInCodeAtom != NULL);
-		_dataInCodeAtom->encode();
-	}
-	
-	if ( _hasOptimizationHints ) {
-		// build linker-optimization-hint info  
-		assert(_optimizationHintsAtom != NULL);
-		_optimizationHintsAtom->encode();
-	}
-	
-	// build classic symbol table
-	assert(_symbolTableAtom != NULL);
-	_symbolTableAtom->encode();
-	assert(_indirectSymbolTableAtom != NULL);
-	_indirectSymbolTableAtom->encode();
-
-	// add relocations to .o files
-	if ( _options.outputKind() == Options::kObjectFile ) {
-		assert(_sectionsRelocationsAtom != NULL);
-		_sectionsRelocationsAtom->encode();
-	}
-
-	if ( !_options.makeCompressedDyldInfo() && !_options.makeThreadedStartsSection() && !_options.makeChainedFixups() ) {
-		// build external relocations 
-		assert(_externalRelocsAtom != NULL);
-		_externalRelocsAtom->encode();
-		// build local relocations 
-		assert(_localRelocsAtom != NULL);
-		_localRelocsAtom->encode();
-	}
-
 	// update address and file offsets now that linkedit content has been generated
 	uint64_t curLinkEditAddress = 0;
 	uint64_t curLinkEditfileOffset = 0;
@@ -326,13 +266,17 @@ void OutputFile::updateLINKEDITAddresses(ld::Internal& state)
 				maxAlignment = atom->alignment().powerOf2;
 			// calculate section offset for this atom
 			uint64_t alignment = 1 << atom->alignment().powerOf2;
-			uint64_t currentModulus = (offset % alignment);
+			uint64_t currentModulus = (curLinkEditAddress % alignment);
 			uint64_t requiredModulus = atom->alignment().modulus;
 			if ( currentModulus != requiredModulus ) {
-				if ( requiredModulus > currentModulus )
-					offset += requiredModulus-currentModulus;
-				else
-					offset += requiredModulus+alignment-currentModulus;
+				if ( requiredModulus > currentModulus ) {
+					curLinkEditAddress    += requiredModulus-currentModulus;
+					curLinkEditfileOffset += requiredModulus-currentModulus;
+				}
+				else {
+					curLinkEditAddress    += requiredModulus+alignment-currentModulus;
+					curLinkEditfileOffset += requiredModulus+alignment-currentModulus;
+				}
 			}
 			(const_cast<ld::Atom*>(atom))->setSectionOffset(offset);
 			(const_cast<ld::Atom*>(atom))->setSectionStartAddress(curLinkEditAddress);
@@ -347,6 +291,11 @@ void OutputFile::updateLINKEDITAddresses(ld::Internal& state)
 		curLinkEditfileOffset += sect->size;
 	}
 	
+	if ( _hasCodeSignature ) {
+		assert(_codeSignatureAtom != NULL);
+		_codeSignatureAtom->encode();
+	}
+
 	_fileSize = state.sections.back()->fileOffset + state.sections.back()->size;
 }
 
@@ -371,12 +320,14 @@ void OutputFile::setLoadCommandsPadding(ld::Internal& state)
 		case Options::kPreload:
 			// mach-o MH_PRELOAD files need no padding between load commands and first section
 			paddingSize = 0;
+			break;
 		case Options::kKextBundle:
 			if ( _options.useTextExecSegment() ) {
 				paddingSize = 32;
 				break;
 			}
 			// else fall into default case
+			[[clang::fallthrough]];
 		default:
 			// work backwards from end of segment and lay out sections so that extra room goes to padding atom
 			uint64_t addr = 0;
@@ -674,7 +625,7 @@ void OutputFile::rangeCheckAbsolute32(int64_t displacement, ld::Internal& state,
 		if ( (_options.architecture() == CPU_TYPE_ARM) || (_options.architecture() == CPU_TYPE_I386) ) {
 			// Unlikely userland code does funky stuff like this, so warn for them, but not warn for -preload or -static
 			if ( (_options.outputKind() != Options::kPreload) && (_options.outputKind() != Options::kStaticExecutable) ) {
-				warning("32-bit absolute address out of range (0x%08llX max is 4GB): from %s + 0x%08X (0x%08llX) to 0x%08llX", 
+				warning("32-bit absolute address out of range (0x%08llX max is 4GB): from %s + 0x%08X (0x%08llX) to 0x%08llX",
 						displacement, atom->name(), fixup->offsetInAtom, atom->finalAddress(), displacement);
 			}
 			return;
@@ -743,7 +694,7 @@ void OutputFile::rangeCheckARMBranch24(int64_t displacement, ld::Internal& state
 bool OutputFile::checkThumbBranch22Displacement(int64_t displacement)
 {
 	// thumb2 supports  +/- 16MB displacement
-	if ( _options.preferSubArchitecture() && _options.archSupportsThumb2() ) {
+	if ( _options.archThumb2Support() >= Thumb2Support::branch24 ) {
 		if ( (displacement > 16777214LL) || (displacement < (-16777216LL)) ) {
 			return false;
 		}
@@ -766,7 +717,7 @@ void OutputFile::rangeCheckThumbBranch22(int64_t displacement, ld::Internal& sta
 	printSectionLayout(state);
 
 	const ld::Atom* target;	
-	if ( _options.preferSubArchitecture() && _options.archSupportsThumb2() ) {
+	if ( _options.archThumb2Support() >= Thumb2Support::branch24 ) {
 		throwf("b/bl/blx thumb2 branch out of range (%lld max is +/-16MB): from %s (0x%08llX) to %s (0x%08llX)", 
 				displacement, atom->name(), atom->finalAddress(), referenceTargetAtomName(state, fixup), 
 				addressOf(state, fixup, &target));
@@ -778,6 +729,7 @@ void OutputFile::rangeCheckThumbBranch22(int64_t displacement, ld::Internal& sta
 	}
 }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 void OutputFile::rangeCheckPPCBranch24(int64_t displacement, ld::Internal& state, const ld::Atom* atom, const ld::Fixup* fixup)
 {
 	const int64_t bl_eightMegLimit = 0x00FFFFFF;
@@ -805,6 +757,7 @@ void OutputFile::rangeCheckPPCBranch14(int64_t displacement, ld::Internal& state
 				addressOf(state, fixup, &target));
 	}
 }
+#endif // SUPPORT_ARCH_ppc
 
 void OutputFile::rangeCheckARM64Branch26(int64_t displacement, ld::Internal& state, const ld::Atom* atom, const ld::Fixup* fixup)
 {
@@ -1339,6 +1292,7 @@ static bool isPageOffsetKind(const ld::Fixup* fixup, bool mustBeGOT=false)
 	const ld::Fixup* f;
 	switch ( fixup->kind ) {
 		case ld::Fixup::kindStoreTargetAddressARM64PageOff12:
+		case ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad:
 			return !mustBeGOT;
 		case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPageOff12:
 		case ld::Fixup::kindStoreTargetAddressARM64GOTLeaPageOff12:
@@ -1376,6 +1330,38 @@ static bool isPageOffsetKind(const ld::Fixup* fixup, bool mustBeGOT=false)
 		break; \
 	} 
 
+#if SUPPORT_ARCH_riscv32
+// Extract bits V[Begin:End], where range is inclusive, and Begin must be < 63.
+static uint32_t extractBits(uint64_t v, uint32_t begin, uint32_t end) {
+  return (v & ((1ULL << (begin + 1)) - 1)) >> end;
+}
+
+bool OutputFile::checkRISCVBranchDisplacement(int64_t displacement)
+{
+	const int64_t oneMegLimit  = 0xfffff;
+	return ( (displacement < oneMegLimit) && (displacement > (-oneMegLimit)) );
+}
+
+void OutputFile::rangeCheckRISCVBranch20(int64_t displacement, ld::Internal& state, const ld::Atom* atom, const ld::Fixup* fixup)
+{
+	const int64_t oneMegLimit  = 0xfffff;
+	if ( (displacement > oneMegLimit) || (displacement < (-oneMegLimit)) ) {
+		// show layout of final image
+		printSectionLayout(state);
+		
+		const ld::Atom* target;
+		throwf("20-bit branch out of range (%lld max is +/-1MB): from %s (0x%08llX) to %s (0x%08llX)",
+				displacement, atom->name(), atom->finalAddress(), referenceTargetAtomName(state, fixup), 
+				fixup->binding ? addressOf(state, fixup, &target) : 0);
+	}
+}
+#endif
+
+
+#if SUPPORT_ARCH_arm64e
+static os_lock_unfair_s  sAuthenticatedFixupDataLock = OS_LOCK_UNFAIR_INIT; // to serialize building of _authenticatedFixupData
+#endif
+
 void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::Atom* atom, uint8_t* buffer)
 {
 	//fprintf(stderr, "applyFixUps() on %s\n", atom->name());
@@ -1385,21 +1371,29 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 	int64_t delta;
 	uint32_t instruction;
 	uint32_t newInstruction;
-	uint16_t instructionLowHalf;
+#if SUPPORT_ARCH_riscv32
+	uint32_t imm20;
+	uint32_t imm10_1;
+	uint32_t imm11;
+	uint32_t imm19_12;
+	uint32_t imm12;
+	int32_t  signedImm12;
+#endif
 	bool is_bl;
 	bool is_blx;
 	bool is_b;
 	bool thumbTarget = false;
-	// a delta (target - from) is resolved at link time and never needs a chained fixup
-	bool isDelta = false;
+	bool isRelative = false;
 	std::map<uint32_t, const Fixup*> usedByHints;
 #if SUPPORT_ARCH_arm64e
 	Fixup::AuthData authData;
 #endif
+	Fixup* prevFixup = nullptr;
 	for (ld::Fixup::iterator fit = atom->fixupsBegin(), end=atom->fixupsEnd(); fit != end; ++fit) {
 		uint8_t* fixUpLocation = &buffer[fit->offsetInAtom];
-		if ( fit->firstInCluster() )
-			isDelta = false;
+		if ( fit->firstInCluster() ) {
+			isRelative = false;
+		}
 		ld::Fixup::LOH_arm64 lohExtra;
 		switch ( (ld::Fixup::Kind)(fit->kind) ) { 
 			case ld::Fixup::kindNone:
@@ -1410,7 +1404,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 			case ld::Fixup::kindNoneGroupSubordinatePersonality:
 				break;
 			case ld::Fixup::kindSetTargetAddress:
-				accumulator = addressOf(state, fit, &toTarget);			
+				accumulator = addressOf(state, fit, &toTarget);
 				thumbTarget = targetIsThumb(state, fit);
 				if ( thumbTarget ) 
 					accumulator |= 1;
@@ -1421,7 +1415,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				delta = addressOf(state, fit, &fromTarget);
 				if ( ! fit->contentAddendOnly )
 					accumulator -= delta;
-				isDelta = true;
+				isRelative = true;
 				break;
 			case ld::Fixup::kindAddAddend:
 				if ( ! fit->contentIgnoresAddend ) {
@@ -1445,8 +1439,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				thumbTarget = targetIsThumb(state, fit);
 				if ( thumbTarget )
 					accumulator |= 1;
-				// an offset from the mach_header is resolved at link time too
-				isDelta = true;
+				isRelative = true;
 				break;
 			case ld::Fixup::kindSetTargetSectionOffset:
 				accumulator = sectionOffsetOf(state, fit);
@@ -1465,15 +1458,15 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				break;
 			case ld::Fixup::kindStoreLittleEndian32:
 				rangeCheckAbsolute32(accumulator, state, atom, fit);
-				if ( _options.makeChainedFixups() && !fit->contentAddendOnly && !isDelta && (atom->contentType() != ld::Atom::ContentType::typeCFI)
+				if ( _hasChainedFixups && !fit->contentAddendOnly && (atom->contentType() != ld::Atom::ContentType::typeCFI)
 				 	&& (atom->section().type() != ld::Section::typeUnwindInfo) && (atom->section().type() != ld::Section::typeCode)
-				 	&& (atom->section().type() != ld::Section::typeDtraceDOF)  )
+				 	&& (atom->section().type() != ld::Section::typeDtraceDOF) && !isRelative )
 					setFixup32(fixUpLocation, accumulator, toTarget);
 				else
 					set32LE(fixUpLocation, accumulator);
 				break;
 			case ld::Fixup::kindStoreLittleEndian64:
-				if ( _options.makeChainedFixups() && !fit->contentAddendOnly && !isDelta && (atom->contentType() != ld::Atom::ContentType::typeCFI) )
+				if ( _hasChainedFixups && !fit->contentAddendOnly && !isRelative )
 					setFixup64(fixUpLocation, accumulator, toTarget);
 				else
 					set64LE(fixUpLocation, accumulator);
@@ -1585,6 +1578,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 			case ld::Fixup::kindStoreTargetAddressARMLoad12:
 				accumulator = addressOf(state, fit, &toTarget);
 				// fall into kindStoreARMLoad12 case
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreARMLoad12:
 				delta = accumulator - (atom->finalAddress() + fit->offsetInAtom + 8);
 				rangeCheckARM12(delta, state, atom, fit);
@@ -1599,6 +1593,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				}
 				set32LE(fixUpLocation, newInstruction);
 				break;
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 			case ld::Fixup::kindStorePPCBranch14:
 				delta = accumulator - (atom->finalAddress() + fit->offsetInAtom);
 				rangeCheckPPCBranch14(delta, state, atom, fit);
@@ -1634,6 +1629,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				newInstruction = (instruction & 0xFFFF0000) | ((accumulator >> 16) & 0xFFFF);
 				set32BE(fixUpLocation, newInstruction);
 				break;
+#endif // SUPPORT_ARCH_ppc
 			case ld::Fixup::kindDtraceExtra:
 				break;
 			case ld::Fixup::kindStoreX86DtraceCallSiteNop:
@@ -1656,6 +1652,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 					fixUpLocation[3] = 0x90;		// 1-byte nop
 				}
 				break;
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 			case ld::Fixup::kindStorePPCDtraceCallSiteNop:
 				if ( _options.outputKind() != Options::kObjectFile ) {
 					// change call site to a NOP
@@ -1668,6 +1665,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 					set32BE(fixUpLocation, 0x38600000);
 				}
 				break;
+#endif // SUPPORT_ARCH_ppc
 			case ld::Fixup::kindStoreARMDtraceCallSiteNop:
 				if ( _options.outputKind() != Options::kObjectFile ) {
 					// change call site to a NOP
@@ -1737,7 +1735,9 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				if ( fit->contentAddendOnly )
 					accumulator = 0;
 				rangeCheckAbsolute32(accumulator, state, atom, fit);
-				if ( _options.makeChainedFixups() && !fit->contentAddendOnly )
+				if ( !_options.outputSlidable() && (toTarget != nullptr) && (toTarget->definition() != ld::Atom::definitionProxy) )
+					set32LE(fixUpLocation, accumulator);
+				else if ( _hasChainedFixups && !fit->contentAddendOnly )
 					setFixup32(fixUpLocation, accumulator, toTarget);
 				else
 					set32LE(fixUpLocation, accumulator);
@@ -1745,9 +1745,22 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 			case ld::Fixup::kindStoreTargetAddressLittleEndian64:
 				accumulator = addressOf(state, fit, &toTarget);
 				if ( fit->contentAddendOnly )
-					accumulator = 0;
-				if ( _options.makeChainedFixups() && !fit->contentAddendOnly )
+					set64LE(fixUpLocation, 0);
+				else if ( !_options.outputSlidable() && (toTarget != nullptr) && (toTarget->definition() != ld::Atom::definitionProxy) )
+					set64LE(fixUpLocation, accumulator);
+#if SUPPORT_ARCH_arm64e
+				else if ( (atom->section().type() == ld::Section::typeTLVDefs) && (fit->offsetInAtom == 0) && _options.supportsAuthenticatedPointers() && _hasChainedFixups ) {
+					// rdar://84270706 (compiler forgot to sign thread local thunk pointer)
+					authData.discriminator = 0;
+					authData.hasAddressDiversity = 0;
+					authData.key = Fixup::AuthData::ptrauth_key_asia;
+					setFixup64e(fixUpLocation, accumulator, authData, toTarget);
+				}
+#endif
+				else if ( _hasChainedFixups && !fit->contentAddendOnly )
 					setFixup64(fixUpLocation, accumulator, toTarget);
+				else if ( (atom->contentType() == ld::Atom::typeInitializerPointers) && _options.dyldLoadsOutput() && ((accumulator-mhAddress) > 0x100000000ULL) )
+					throwf("initializer '%s' is >4GB from start of image", toTarget->name());
 				else
 					set64LE(fixUpLocation, accumulator);
 				break;
@@ -1767,19 +1780,17 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 					accumulator |= 1ULL << 63;
 					set64LE(fixUpLocation, accumulator);
 				}
-				else if  (_options.outputKind() == Options::kKextBundle ) {
-					// kexts dont' handle auth pointers, write unauth pointer
-					set64LE(fixUpLocation, accumulator);
-				}
 				else {
-					if ( _options.makeChainedFixups() ) {
+					if ( _hasChainedFixups ) {
 						setFixup64e(fixUpLocation, accumulator, authData, toTarget);
 					}
 					else {
 						auto fixupOffset = (uintptr_t)(fixUpLocation - mhAddress);
-						assert(_authenticatedFixupData.find(fixupOffset) == _authenticatedFixupData.end());
-						auto authneticatedData = std::make_pair(authData, accumulator);
-						_authenticatedFixupData[fixupOffset] = authneticatedData;
+						os_lock_lock(&sAuthenticatedFixupDataLock);
+							assert(_authenticatedFixupData.find(fixupOffset) == _authenticatedFixupData.end());
+							auto authneticatedData = std::make_pair(authData, accumulator);
+							_authenticatedFixupData[fixupOffset] = authneticatedData;
+						os_lock_unlock(&sAuthenticatedFixupDataLock);
 						// Zero out this entry which we will expect later.
 						set64LE(fixUpLocation, 0);
 					}
@@ -1800,19 +1811,17 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 					accumulator |= 1ULL << 63;
 					set64LE(fixUpLocation, accumulator);
 				}
-				else if  (_options.outputKind() == Options::kKextBundle ) {
-					// kexts dont' handle auth pointers, write unauth pointer
-					set64LE(fixUpLocation, accumulator);
-				}
 				else {
-					if ( _options.makeChainedFixups() ) {
+					if ( _hasChainedFixups ) {
 						setFixup64e(fixUpLocation, accumulator, authData, toTarget);
 					}
 					else {
 						auto fixupOffset = (uintptr_t)(fixUpLocation - mhAddress);
-						assert(_authenticatedFixupData.find(fixupOffset) == _authenticatedFixupData.end());
-						auto authneticatedData = std::make_pair(authData, accumulator);
-						_authenticatedFixupData[fixupOffset] = authneticatedData;
+						os_lock_lock(&sAuthenticatedFixupDataLock);
+							assert(_authenticatedFixupData.find(fixupOffset) == _authenticatedFixupData.end());
+							auto authneticatedData = std::make_pair(authData, accumulator);
+							_authenticatedFixupData[fixupOffset] = authneticatedData;
+						os_lock_unlock(&sAuthenticatedFixupDataLock);
 						// Zero out this entry which we will expect later.
 						set64LE(fixUpLocation, 0);
 					}
@@ -1912,6 +1921,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				if ( fit->contentDetlaToAddendOnly )
 					accumulator = 0;
 				// fall into kindStoreARMBranch24 case
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreARMBranch24:
 				// The pc added will be +8 from the pc
 				delta = accumulator - (atom->finalAddress() + fit->offsetInAtom + 8);
@@ -1988,6 +1998,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				if ( fit->contentDetlaToAddendOnly )
 					accumulator = 0;
 				// fall into kindStoreThumbBranch22 case
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreThumbBranch22:
 				instruction = get32LE(fixUpLocation);
 				is_bl = ((instruction & 0xD000F800) == 0xD000F000);
@@ -2016,7 +2027,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 						delta += 0x2000000;
 				}
 				rangeCheckThumbBranch22(delta, state, atom, fit);
-				if ( _options.preferSubArchitecture() && _options.archSupportsThumb2() ) {
+				if ( _options.archThumb2Support() >= Thumb2Support::branch24) {
 					// The instruction is really two instructions:
 					// The lower 16 bits are the first instruction, which contains the high
 					//   11 bits of the displacement.
@@ -2133,6 +2144,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 			case ld::Fixup::kindStoreTargetAddressARM64Branch26:
 				accumulator = addressOf(state, fit, &toTarget);
 				// fall into kindStoreARM64Branch26 case
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreARM64Branch26:
 				if ( fit->contentAddendOnly )
 					delta = accumulator;
@@ -2150,6 +2162,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 			case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadNowLeaPage21:
 				accumulator = addressOf(state, fit, &toTarget);
 				// fall into kindStoreARM64Branch26 case
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreARM64GOTLeaPage21:
 			case ld::Fixup::kindStoreARM64GOTLoadPage21:
 			case ld::Fixup::kindStoreARM64TLVPLoadPage21:
@@ -2174,10 +2187,13 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				// so the address doesn't need to be aligned.
 				if ( _options.outputKind() == Options::kObjectFile )
 					break;
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreTargetAddressARM64PageOff12:
+			case ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad:
 			case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadPageOff12:
 				accumulator = addressOf(state, fit, &toTarget);
 				// fall into kindAddressARM64PageOff12 case
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreARM64TLVPLoadPageOff12:
 			case ld::Fixup::kindStoreARM64GOTLoadPageOff12:
 			case ld::Fixup::kindStoreARM64PageOff12:
@@ -2228,12 +2244,29 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 						offset = 0;
 					uint32_t imm12 = offset << 10;
 					newInstruction = (instruction & 0xFFC003FF) | imm12;
+
+					// Convert to an LDR if needed
+					if ( fit->kind == ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad ) {
+						AddInfo addInfo;
+						if ( !parseADD(newInstruction, addInfo) )
+							throwf("Reloc does not point to an ADD instruction in %s", atom->name());
+						LoadStoreInfo ldrInfo;
+						ldrInfo.reg 	= addInfo.destReg;
+						ldrInfo.baseReg = addInfo.srcReg;
+						ldrInfo.offset 	= addInfo.addend;
+						ldrInfo.size 	= 8;
+						ldrInfo.isStore	= false;
+						ldrInfo.isFloat = false;
+						ldrInfo.signEx 	= signedNot;
+						newInstruction = makeLoadOrStore(ldrInfo);
+					}
 					set32LE(fixUpLocation, newInstruction);
 				}
 				break;
 			case ld::Fixup::kindStoreTargetAddressARM64GOTLeaPageOff12:
 				accumulator = addressOf(state, fit, &toTarget);
 				// fall into kindStoreARM64GOTLoadPage21 case
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreARM64GOTLeaPageOff12:
 				{
 					// GOT entry was optimized away, change LDR instruction to a ADD
@@ -2249,6 +2282,7 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 			case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadNowLeaPageOff12:
 				accumulator = addressOf(state, fit, &toTarget);
 				// fall into kindStoreARM64TLVPLeaPageOff12 case
+				[[clang::fallthrough]];
 			case ld::Fixup::kindStoreARM64TLVPLoadNowLeaPageOff12:
 				{
 					// TLV thunk in same linkage unit, so LEA it directly, changing LDR instruction to a ADD
@@ -2264,7 +2298,12 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 			case ld::Fixup::kindStoreARM64PointerToGOT:
 				set64LE(fixUpLocation, accumulator);
 				break;
-        case ld::Fixup::kindStoreARM64PCRelToGOT:
+#if SUPPORT_ARCH_arm64_32
+			case ld::Fixup::kindStoreARM64PointerToGOT32:
+				set32LE(fixUpLocation, accumulator);
+				break;
+#endif
+			case ld::Fixup::kindStoreARM64PCRelToGOT:
 				if ( fit->contentAddendOnly )
 					delta = accumulator;
 				else
@@ -2272,20 +2311,141 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				set32LE(fixUpLocation, delta);
 				break;
 #endif
-			case ld::Fixup::kindStoreTargetAddressPPCBranch24:
-				accumulator = addressOf(state, fit, &toTarget);
-				if ( fit->contentDetlaToAddendOnly )
-					accumulator = 0;
-				// fall into kindStorePPCBranch24 case
-			case ld::Fixup::kindStorePPCBranch24:
+#if SUPPORT_ARCH_riscv32
+			case ld::Fixup::kindStoreRISCVBranch20:
+				if ( fit->contentAddendOnly )
+					break; // nothing to change in ld -r mode
+				if ( toTarget->contentType() == ld::Atom::typeBranchIsland ) {
+					// Branching to island.  If ultimate target is in range, branch there directly.
+					for (ld::Fixup::iterator islandfit = toTarget->fixupsBegin(), end=toTarget->fixupsEnd(); islandfit != end; ++islandfit) {
+						if ( islandfit->kind == ld::Fixup::kindIslandTarget ) {
+							const ld::Atom* islandTarget = NULL;
+							uint64_t islandTargetAddress = addressOf(state, islandfit, &islandTarget);
+							delta = islandTargetAddress - (atom->finalAddress() + fit->offsetInAtom + 8);
+							if ( checkRISCVBranchDisplacement(delta) ) {
+								toTarget    = islandTarget;
+								accumulator = islandTargetAddress;
+							}
+							break;
+						}
+					}
+				}
 				delta = accumulator - (atom->finalAddress() + fit->offsetInAtom);
-				rangeCheckPPCBranch24(delta, state, atom, fit);
-				instruction = get32BE(fixUpLocation);
-				newInstruction = (instruction & 0xFC000003) | ((uint32_t)delta & 0x03FFFFFC);
-				set32BE(fixUpLocation, newInstruction);
+				instruction = get32LE(fixUpLocation);
+				imm20    = extractBits(delta, 20, 20) << 31;
+				imm10_1  = extractBits(delta, 10,  1) << 21;
+				imm11    = extractBits(delta, 11, 11) << 20;
+				imm19_12 = extractBits(delta, 19, 12) << 12;
+				rangeCheckRISCVBranch20(delta, state, atom, prevFixup);	// JAL is always a two fixup cluster, the first of which holds the target
+				newInstruction = instruction | imm20 | imm10_1 | imm11 | imm19_12;
+				set32LE(fixUpLocation, newInstruction);
 				break;
+			case ld::Fixup::kindStoreRISCVhi20:
+				// the lui instruction encodes the hi20 bits of the address to target
+				if ( fit->contentAddendOnly )
+					break; // nothing to change in ld -r mode
+				delta = accumulator;
+				if ( delta & 0x00000800 ) {
+					// paired addi or lw instruction sign extends its 12-bit imm, so we need to compensate
+					delta += 0x1000;
+				}
+				instruction = get32LE(fixUpLocation);
+				newInstruction = (instruction & 0x00000FFF) | (delta & 0xFFFFF000);
+				set32LE(fixUpLocation, newInstruction);
+				break;
+			case ld::Fixup::kindStoreRISCVlo12:
+				// the addi/load/store instruction encodes the lo12 bits of the address to target
+				if ( fit->contentAddendOnly )
+					break; // nothing to change in ld -r mode
+				delta = accumulator;
+				instruction = get32LE(fixUpLocation);
+				if ((instruction & 0x7F) == 0x23 || (instruction & 0x7F) == 0x27) {
+					// sw/sh/sb/fsw/fsd
+					uint32_t imm11_5 = extractBits(delta, 11, 5) << 25;
+					uint32_t imm4_0 = extractBits(delta, 4, 0) << 7;
+					newInstruction = (instruction & 0x1FFF07F) | imm11_5 | imm4_0;
+				} else {
+					// addi/lw/lh/lb
+					newInstruction = (instruction & 0x000FFFFF) | ((delta & 0x00000FFF) << 20);
+				}
+				set32LE(fixUpLocation, newInstruction);
+				break;
+			case ld::Fixup::kindStoreRISCVhi20PCRel:
+				// the auipc instruction encodes the hi20 bits of the 32-bit pc-rel address to target
+				if ( fit->contentAddendOnly )
+					break; // nothing to change in ld -r mode
+				delta = accumulator - ((atom->finalAddress() + fit->offsetInAtom));
+				if ( delta & 0x00000800 ) {
+					// paired addi or lw instruction sign extends its 12-bit imm, so we need to compensate
+					delta += 0x1000;
+				}
+				// FIXME: rangeCheck(delta, state, atom, fit);
+				instruction = get32LE(fixUpLocation);
+				newInstruction = (instruction & 0x00000FFF) | (delta & 0xFFFFF000);
+				set32LE(fixUpLocation, newInstruction);
+				break;
+			case ld::Fixup::kindStoreRISCVlo12PCRel:
+				// the addi instruction encodes the lo12 bits of the 32-bit pc-rel address to target
+				if ( fit->contentAddendOnly )
+					break; // nothing to change in ld -r mode
+				delta = accumulator - ((atom->finalAddress() + fit->offsetInAtom));
+				instruction = get32LE(fixUpLocation);
+				if ((instruction & 0x7F) == 0x23 || (instruction & 0x7F) == 0x27) {
+					// sw/sh/sb/fsw/fsd
+					signedImm12 = ((int32_t)instruction) >> 20;
+					signedImm12 = (signedImm12 & ~0x1F) | extractBits(instruction, 11, 7);
+					delta -= signedImm12;
+					// FIXME: rangeCheck(delta, state, atom, fit);
+					uint32_t imm11_5 = extractBits(delta, 11, 5) << 25;
+					uint32_t imm4_0 = extractBits(delta, 4, 0) << 7;
+					newInstruction = (instruction & 0x1FFF07F) | imm11_5 | imm4_0;
+				} else {
+					// addi/lw/lh/lb
+					signedImm12 = ((int32_t)instruction) >> 20;
+					delta -= signedImm12;
+					// FIXME: rangeCheck(delta, state, atom, fit);
+					newInstruction = (instruction & 0x000FFFFF) | ((delta & 0x00000FFF) << 20);
+				}
+				set32LE(fixUpLocation, newInstruction);
+				break;
+			case ld::Fixup::kindStoreRISCVhi20PCRelGOT:
+				break;
+			case ld::Fixup::kindStoreRISCVlo12PCRelGOT:
+				break;
+			case ld::Fixup::kindStoreRISCVhi20GOT:
+				break;
+			case ld::Fixup::kindStoreRISCVlo12GOT:
+				break;
+			case ld::Fixup::kindStoreRISCVlo12PCRelwasGOT:
+				// was auipc/lw, change to auipc/addi
+				assert( !fit->contentAddendOnly ); // transform should not happen in ld -r mode
+				delta = accumulator - ((atom->finalAddress() + fit->offsetInAtom));
+				instruction = get32LE(fixUpLocation);
+				imm12 = (instruction >> 20);
+				signedImm12 = (int32_t)imm12;
+				if ( signedImm12 & 0x800 )
+					signedImm12 |= 0xFFFFF000;
+				delta -= signedImm12;
+				instruction = get32LE(fixUpLocation);
+				newInstruction = (instruction & 0xFFFF8F80) | 0x00000013; // change LW to ADDI
+				newInstruction = (newInstruction & 0x000FFFFF) | ((delta & 0x00000FFF) << 20);
+				set32LE(fixUpLocation, newInstruction);
+				break;
+			case ld::Fixup::kindStoreRISCVlo12wasGOT:
+				// was lui/lw, change to aui/addi
+				assert( !fit->contentAddendOnly ); // transform should not happen in ld -r mode
+				delta = accumulator;
+				instruction = get32LE(fixUpLocation);
+				newInstruction = (instruction & 0xFFFF8F80) | 0x00007013; // change LW to ADDI
+				newInstruction = (instruction & 0x000FFFFF) | ((delta & 0x00000FFF) << 20);
+				set32LE(fixUpLocation, newInstruction);
+				break;
+#endif // SUPPORT_ARCH_riscv32
 		}
+		prevFixup = fit;
 	}
+
+
 	
 #if SUPPORT_ARCH_arm64
 	// after all fixups are done on atom, if there are potential optimizations, do those
@@ -2741,11 +2901,16 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 
 }
 
-static bool chainedFixupAddendFitsInline(uint64_t accumulator, uint16_t chainedPointerFormat) {
+static bool chainedFixupBindAddendFitsInline(uint64_t accumulator, uint16_t chainedPointerFormat) {
 	switch (chainedPointerFormat) {
 		case DYLD_CHAINED_PTR_ARM64E:
-			return (accumulator <= 0x80000);
+		case DYLD_CHAINED_PTR_ARM64E_KERNEL:
+		case DYLD_CHAINED_PTR_ARM64E_USERLAND:
+		case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+		case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
+			return (accumulator < 0x40000) || (accumulator >= 0xFFFFFFFFFFFC0000ULL);
 		case DYLD_CHAINED_PTR_64:
+		case DYLD_CHAINED_PTR_64_OFFSET:
 			return (accumulator <= 255);
 		case DYLD_CHAINED_PTR_32:
 			return (accumulator <= 63);
@@ -2753,30 +2918,43 @@ static bool chainedFixupAddendFitsInline(uint64_t accumulator, uint16_t chainedP
 			assert(0 && "Binds are not supported");
 			return false;
 		case DYLD_CHAINED_PTR_32_FIRMWARE:
-			assert(0 && "Binds are not supported");
+			return (accumulator == 0);
 			return false;
 	}
 	assert(0 && "Unknown pointer format");
 	return false;
 }
 
-// <rdar://problem/13828711> an import alias (e.g. a re-exported N_INDR symbol) binds as its base
-const ld::Atom* OutputFile::importAliasBase(const ld::Atom* target)
+bool OutputFile::targetNeedsNoFixup(const ld::Atom* toTarget)
 {
-	if ( target->isAlias() && (target->definition() == ld::Atom::definitionProxy) ) {
-		for (ld::Fixup::iterator fit = target->fixupsBegin(), end=target->fixupsEnd(); fit != end; ++fit) {
-			if ( fit->firstInCluster() && (fit->kind == ld::Fixup::kindNoneFollowOn)
-				 && (fit->binding == ld::Fixup::bindingDirectlyBound) )
-				return fit->u.target;
+	if ( toTarget->isAlias() && (toTarget->definition() == ld::Atom::definitionProxy) ) {
+		// <rdar://problem/13828711> if target is an import alias, use base of alias
+		for (ld::Fixup::iterator tfit = toTarget->fixupsBegin(), end=toTarget->fixupsEnd(); tfit != end; ++tfit) {
+			if ( tfit->firstInCluster() && (tfit->kind == ld::Fixup::kindNoneFollowOn) && (tfit->binding == ld::Fixup::bindingDirectlyBound) ) {
+				toTarget = tfit->u.target;
+			}
 		}
 	}
-	return target;
+
+	// rdar://95367013 (Linker crashes when using absolute symbols)
+	return toTarget->definition() == ld::Atom::definitionAbsolute;
 }
 
-// An authenticated bind has no addend field (dyld_chained_ptr_arm64e_auth_bind), so its addend always goes in the import table.
-bool OutputFile::needsBind(const ld::Atom* toTarget, uint64_t* accumulator, uint64_t* inlineAddend,
-						   uint32_t* bindOrdinal, uint32_t* libOrdinal, bool authenticated) const {
-	toTarget = importAliasBase(toTarget);
+bool OutputFile::needsBind(const ld::Atom*& toTarget, bool authPtr, uint64_t* accumulator, uint64_t* inlineAddend,
+						   uint32_t* bindOrdinal, uint32_t* libOrdinal) const {
+
+
+
+	if ( toTarget->isAlias() && (toTarget->definition() == ld::Atom::definitionProxy) ) {
+		   // <rdar://problem/13828711> if target is an import alias, use base of alias
+		   for (ld::Fixup::iterator tfit = toTarget->fixupsBegin(), end=toTarget->fixupsEnd(); tfit != end; ++tfit) {
+			   if ( tfit->firstInCluster() && (tfit->kind == ld::Fixup::kindNoneFollowOn) && (tfit->binding == ld::Fixup::bindingDirectlyBound) ) {
+				   //fprintf(stderr, "switching import of %s to import of %s\n", target->name(),  tfit->u.target->name());
+				   toTarget = tfit->u.target;
+			   }
+		   }
+	   }
+
 	bool isBind = false;
 	bool isWeakBind = false;
 	switch ( toTarget->definition() ) {
@@ -2793,7 +2971,7 @@ bool OutputFile::needsBind(const ld::Atom* toTarget, uint64_t* accumulator, uint
 			if ( toTarget->scope() != ld::Atom::scopeGlobal )
 				break;
 			// reference to global weak def needs weak binding
-			if ( (toTarget->combine() == ld::Atom::combineByName) && (toTarget->definition() == ld::Atom::definitionRegular) ) {
+			if ( (toTarget->combine() == ld::Atom::combineByName) && (toTarget->definition() == ld::Atom::definitionRegular) && _options.dyldOrKernelLoadsOutput() ) {
 				isWeakBind = true;
 			}
 			else if ( _options.outputKind() == Options::kDynamicExecutable ) {
@@ -2803,6 +2981,12 @@ bool OutputFile::needsBind(const ld::Atom* toTarget, uint64_t* accumulator, uint
 				// for flat-namespace or interposable two-level-namespace
 				// all references to exported symbols get indirected
 				if ( (_options.nameSpace() != Options::kTwoLevelNameSpace) || _options.interposable(toTarget->name()) ) {
+					isBind = true;
+					uint64_t targetAddr = toTarget->finalAddress();
+					// thumb bit should not be in addend
+					if ( toTarget->isThumb() )
+						*accumulator &= -2;
+					*accumulator -= targetAddr;
 					break;
 				}
 				else if ( _options.forceCoalesce(toTarget->name()) ) {
@@ -2821,7 +3005,7 @@ bool OutputFile::needsBind(const ld::Atom* toTarget, uint64_t* accumulator, uint
 			// thumb bit should not be in addend
 			if ( toTarget->isThumb() )
 				*accumulator &= -2;
-			if ( !authenticated && chainedFixupAddendFitsInline(*accumulator, chainedPointerFormat()) ) {
+			if ( !authPtr && chainedFixupBindAddendFitsInline(*accumulator, chainedPointerFormat()) ) {
 				if ( inlineAddend != nullptr )
 					*inlineAddend = *accumulator;
 				*accumulator = 0;
@@ -2835,37 +3019,18 @@ bool OutputFile::needsBind(const ld::Atom* toTarget, uint64_t* accumulator, uint
 	}
 	else if ( isBind ) {
 		if ( accumulator != nullptr ) {
-			if ( !authenticated && chainedFixupAddendFitsInline(*accumulator, chainedPointerFormat()) ) {
+			if ( !authPtr && chainedFixupBindAddendFitsInline(*accumulator, chainedPointerFormat()) ) {
 				if ( inlineAddend != nullptr )
 					*inlineAddend = *accumulator;
 				*accumulator = 0;
 			}
 		}
-		if ( bindOrdinal != nullptr )
-			*bindOrdinal = _chainedFixupBinds.ordinal(toTarget, *accumulator);
-		if ( libOrdinal != nullptr ) {
-			// flat namespace images bind every import by name, as compressedOrdinalForAtom() does
-			// for opcode-based binds; this also covers -undefined suppress, which requires it
-			if ( _options.nameSpace() != Options::kTwoLevelNameSpace ) {
-				*libOrdinal = BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-			}
-			else if ( const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(toTarget->file()) ) {
-				*libOrdinal = dylibToOrdinal(dylib);
-			}
-			// handle undefined dynamic_lookup
-			else if ( _options.undefinedTreatment() == Options::kUndefinedDynamicLookup ) {
-				if ( _options.sharedRegionEligible() )
-					throwf("-undefined dynamic_lookup cannot be used to find '%s' in dylib in dyld shared cache", toTarget->name());
-				*libOrdinal = BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-			}
-			// handle -U _foo
-			else if ( _options.allowedUndefined(toTarget->name()) ) {
-				*libOrdinal = BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
-			}
-			else {
-				throwf("can't find ordinal for imported symbol '%s'", toTarget->name());
-			}
+		if ( bindOrdinal != nullptr ) {
+			uint64_t addend = (accumulator ? *accumulator : 0);
+			*bindOrdinal = _chainedFixupBinds.ordinal(toTarget, addend);
 		}
+		if ( libOrdinal != nullptr )
+			*libOrdinal = compressedOrdinalForAtom(toTarget);
 	}
 	return isBind || isWeakBind;
 }
@@ -2873,9 +3038,14 @@ bool OutputFile::needsBind(const ld::Atom* toTarget, uint64_t* accumulator, uint
 
 void OutputFile::setFixup64(uint8_t* fixUpLocation, uint64_t accumulator, const ld::Atom* toTarget)
 {
+	if ( targetNeedsNoFixup(toTarget) ) {
+		set64LE(fixUpLocation, accumulator);
+		return;
+	}
+
 	uint32_t bindOrdinal = 0;
 	uint64_t inlineAddend = 0;
-	bool isBind = needsBind(toTarget, &accumulator, &inlineAddend, &bindOrdinal);
+	bool isBind = needsBind(toTarget, false, &accumulator, &inlineAddend, &bindOrdinal);
 	switch ( chainedPointerFormat() ) {
 		case DYLD_CHAINED_PTR_64:
 			if ( isBind ) {
@@ -2885,6 +3055,7 @@ void OutputFile::setFixup64(uint8_t* fixUpLocation, uint64_t accumulator, const 
 				b->reserved= 0;
 				b->addend  = inlineAddend;
 				b->ordinal = bindOrdinal;
+				assert(b->ordinal == bindOrdinal);
 				//fprintf(stderr, "%p bind, ord=%03d, addend=%lld %s\n", b, symOrdinal, accumulator, toTarget->name());
 			}
 			else {
@@ -2899,7 +3070,34 @@ void OutputFile::setFixup64(uint8_t* fixUpLocation, uint64_t accumulator, const 
 				assert(reconstituted == accumulator);
 			}
 			break;
+		case DYLD_CHAINED_PTR_64_OFFSET:
+			if ( isBind ) {
+				dyld_chained_ptr_64_bind* b = (dyld_chained_ptr_64_bind*)fixUpLocation;
+				b->bind    = 1;
+				b->next    = 0;	// chained fixed up later once all fixup locations are known
+				b->reserved= 0;
+				b->addend  = inlineAddend;
+				b->ordinal = bindOrdinal;
+				assert(b->ordinal == bindOrdinal);
+				//fprintf(stderr, "%p bind, ord=%03d, addend=%lld %s\n", b, symOrdinal, accumulator, toTarget->name());
+			}
+			else {
+				//fprintf(stderr, "%p rebase, target=0x%08llX %s\n", fixUpLocation, accumulator, toTarget->name());
+				uint64_t vmOffset = (accumulator - _options.machHeaderVmAddr());
+				uint64_t high8 = vmOffset >> 56;
+				vmOffset &= 0x00FFFFFFFFFFFFFFULL;
+				dyld_chained_ptr_64_rebase* r = (dyld_chained_ptr_64_rebase*)fixUpLocation;
+				r->bind    = 0;
+				r->next    = 0;	// chained fixed up later once all fixup locations are known
+				r->reserved= 0;
+				r->high8   = high8;
+				r->target  = vmOffset;
+				uint64_t reconstituted = (((uint64_t)(r->high8)) << 56) + r->target;
+				assert(reconstituted == (accumulator - _options.machHeaderVmAddr()));
+			}
+			break;
 		case DYLD_CHAINED_PTR_ARM64E:
+		case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
 			if ( isBind ) {
 				dyld_chained_ptr_arm64e_bind* b = (dyld_chained_ptr_arm64e_bind*)fixUpLocation;
 				b->auth    = 0;
@@ -2908,6 +3106,7 @@ void OutputFile::setFixup64(uint8_t* fixUpLocation, uint64_t accumulator, const 
 				b->addend  = inlineAddend;
 				b->zero	   = 0;
 				b->ordinal = bindOrdinal;
+				assert(b->ordinal == bindOrdinal);
 				//fprintf(stderr, "%p bind, ord=%03d, addend=%lld %s\n", b, symOrdinal, accumulator, toTarget->name());
 			}
 			else {
@@ -2922,6 +3121,61 @@ void OutputFile::setFixup64(uint8_t* fixUpLocation, uint64_t accumulator, const 
 				assert(reconstituted == accumulator);
 			}
 			break;
+		case DYLD_CHAINED_PTR_ARM64E_KERNEL:
+		case DYLD_CHAINED_PTR_ARM64E_USERLAND:
+			if ( isBind ) {
+				dyld_chained_ptr_arm64e_bind* b = (dyld_chained_ptr_arm64e_bind*)fixUpLocation;
+				b->auth    = 0;
+				b->bind    = 1;
+				b->next    = 0;	// chained fixed up later once all fixup locations are known
+				b->addend  = inlineAddend;
+				b->zero	   = 0;
+				b->ordinal = bindOrdinal;
+				assert(b->ordinal == bindOrdinal);
+				//fprintf(stderr, "%p bind, ord=%03d, addend=%lld %s\n", b, symOrdinal, accumulator, toTarget->name());
+			}
+			else {
+				//fprintf(stderr, "%p rebase, target=0x%08llX %s\n", p64, accumulator, toTarget->name());
+				uint64_t vmOffset = (accumulator - _options.machHeaderVmAddr());
+				uint64_t high8 = vmOffset >> 56;
+				vmOffset &= 0x00FFFFFFFFFFFFFFULL;
+				dyld_chained_ptr_arm64e_rebase* r = (dyld_chained_ptr_arm64e_rebase*)fixUpLocation;
+				r->auth    = 0;
+				r->bind    = 0;
+				r->next    = 0;	// chained fixed up later once all fixup locations are known
+				r->high8   = high8;
+				r->target  = vmOffset;
+				uint64_t reconstituted = (((uint64_t)(r->high8)) << 56) + r->target;
+				assert(reconstituted == (accumulator - _options.machHeaderVmAddr()));
+			}
+			break;
+		case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+			if ( isBind ) {
+				dyld_chained_ptr_arm64e_bind24* b = (dyld_chained_ptr_arm64e_bind24*)fixUpLocation;
+				b->auth    = 0;
+				b->bind    = 1;
+				b->next    = 0;	// chained fixed up later once all fixup locations are known
+				b->addend  = inlineAddend;
+				b->zero	   = 0;
+				b->ordinal = bindOrdinal;
+				assert(b->ordinal == bindOrdinal);
+				//fprintf(stderr, "%p bind, ord=%03d, addend=%lld %s\n", b, symOrdinal, accumulator, toTarget->name());
+			}
+			else {
+				//fprintf(stderr, "%p rebase, target=0x%08llX %s\n", p64, accumulator, toTarget->name());
+				uint64_t vmOffset = (accumulator - _options.machHeaderVmAddr());
+				uint64_t high8 = vmOffset >> 56;
+				vmOffset &= 0x00FFFFFFFFFFFFFFULL;
+				dyld_chained_ptr_arm64e_rebase* r = (dyld_chained_ptr_arm64e_rebase*)fixUpLocation;
+				r->auth    = 0;
+				r->bind    = 0;
+				r->next    = 0;	// chained fixed up later once all fixup locations are known
+				r->high8   = high8;
+				r->target  = vmOffset;
+				uint64_t reconstituted = (((uint64_t)(r->high8)) << 56) + r->target;
+				assert(reconstituted == (accumulator - _options.machHeaderVmAddr()));
+			}
+			break;
 		default:
 			throw("chained binds not implemented yet");
 	}
@@ -2932,9 +3186,12 @@ void OutputFile::setFixup64e(uint8_t* fixUpLocation, uint64_t accumulator, Fixup
 {
 	uint32_t bindOrdinal = 0;
 	uint64_t inlineAddend = 0;
-	bool isBind = needsBind(toTarget, &accumulator, &inlineAddend, &bindOrdinal, nullptr, true);
+	bool isBind = needsBind(toTarget, true, &accumulator, &inlineAddend, &bindOrdinal);
 	switch ( chainedPointerFormat() ) {
 		case DYLD_CHAINED_PTR_ARM64E:
+		case DYLD_CHAINED_PTR_ARM64E_KERNEL:
+		case DYLD_CHAINED_PTR_ARM64E_USERLAND:
+		case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
 			if ( isBind ) {
 				dyld_chained_ptr_arm64e_auth_bind* b = (dyld_chained_ptr_arm64e_auth_bind*)fixUpLocation;
 				b->auth      = 1;
@@ -2945,6 +3202,7 @@ void OutputFile::setFixup64e(uint8_t* fixUpLocation, uint64_t accumulator, Fixup
 				b->diversity = authData.discriminator;
 				b->zero      = 0;
 				b->ordinal   = bindOrdinal;
+				assert(b->ordinal == bindOrdinal);
 				//fprintf(stderr, "%p bind, ord=%03d, addend=%lld %s\n", b, symOrdinal, accumulator, toTarget->name());
 			}
 			else {
@@ -2961,6 +3219,35 @@ void OutputFile::setFixup64e(uint8_t* fixUpLocation, uint64_t accumulator, Fixup
 				assert(r->target == vmOffset);
 			}
 			break;
+		case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+			if ( isBind ) {
+				dyld_chained_ptr_arm64e_auth_bind24* b = (dyld_chained_ptr_arm64e_auth_bind24*)fixUpLocation;
+				b->auth      = 1;
+				b->bind      = 1;
+				b->next      = 0;
+				b->key       = authData.key;
+				b->addrDiv   = authData.hasAddressDiversity;
+				b->diversity = authData.discriminator;
+				b->zero      = 0;
+				b->ordinal   = bindOrdinal;
+				assert(b->ordinal == bindOrdinal);
+				//fprintf(stderr, "%p bind, ord=%03d, addend=%lld %s\n", b, symOrdinal, accumulator, toTarget->name());
+			}
+			else {
+				//fprintf(stderr, "%p rebase, target=0x%08llX %s\n", p64, accumulator, toTarget->name());
+				dyld_chained_ptr_arm64e_auth_rebase* r = (dyld_chained_ptr_arm64e_auth_rebase*)fixUpLocation;
+				uint64_t vmOffset = (accumulator - _options.machHeaderVmAddr());
+				r->auth      = 1;
+				r->bind      = 0;
+				r->next      = 0;
+				r->key       = authData.key;
+				r->addrDiv   = authData.hasAddressDiversity;
+				r->diversity = authData.discriminator;
+				r->target    = vmOffset & 0xFFFFFFFF;
+				assert(r->target == vmOffset);
+			}
+			break;
+
 		default:
 			throw("chained binds not implemented yet");
 	}
@@ -2969,9 +3256,14 @@ void OutputFile::setFixup64e(uint8_t* fixUpLocation, uint64_t accumulator, Fixup
 
 void OutputFile::setFixup32(uint8_t* fixUpLocation, uint64_t accumulator, const ld::Atom* toTarget)
 {
+	if ( targetNeedsNoFixup(toTarget) ) {
+		set32LE(fixUpLocation, accumulator);
+		return;
+	}
+
 	uint32_t bindOrdinal = 0;
 	uint64_t inlineAddend = 0;
-	bool isBind = needsBind(toTarget, &accumulator, &inlineAddend, &bindOrdinal);
+	bool isBind = needsBind(toTarget, false, &accumulator, &inlineAddend, &bindOrdinal);
 	switch ( chainedPointerFormat() ) {
 		case DYLD_CHAINED_PTR_32:
 			if ( isBind ) {
@@ -2980,6 +3272,7 @@ void OutputFile::setFixup32(uint8_t* fixUpLocation, uint64_t accumulator, const 
 				b->next    = 0;	// chained fixed up later once all fixup locations are known
 				b->addend  = inlineAddend;
 				b->ordinal = bindOrdinal;
+				assert(b->ordinal == bindOrdinal);
 				//fprintf(stderr, "%p bind, ord=%03d, addend=%lld %s\n", b, symOrdinal, accumulator, toTarget->name());
 			}
 			else {
@@ -3009,10 +3302,12 @@ void OutputFile::setFixup32(uint8_t* fixUpLocation, uint64_t accumulator, const 
 void OutputFile::copyNoOps(uint8_t* from, uint8_t* to, bool thumb)
 {
 	switch ( _options.architecture() ) {
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case CPU_TYPE_POWERPC:
 			for (uint8_t* p=from; p < to; p += 4)
 				OSWriteBigInt32((uint32_t*)p, 0, 0x60000000);
 			break;
+#endif // SUPPORT_ARCH_ppc
 		case CPU_TYPE_I386:
 		case CPU_TYPE_X86_64:
 			for (uint8_t* p=from; p < to; ++p)
@@ -3073,46 +3368,51 @@ void OutputFile::writeAtoms(ld::Internal& state, uint8_t* wholeBuffer)
 	const bool logThreadedFixups = false;
 
 	// have each atom write itself
-	uint64_t fileOffsetOfEndOfLastAtom = 0;
-	bool lastAtomUsesNoOps = false;
 	uint64_t baseAddress = _options.baseAddress();
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit = state.sections.begin(); sit != state.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
+	for (ld::Internal::FinalSection* sect : state.sections ) {
 		if ( (sect->type() == ld::Section::typeMachHeader) && (_options.outputKind() != Options::kPreload) )
 			baseAddress = sect->address;
+	}
+	__block const char* exception = nullptr;
+	dispatch_apply(state.sections.size(), DISPATCH_APPLY_AUTO, ^(size_t index) {
+		ld::Internal::FinalSection* sect = state.sections[index];
 		if ( takesNoDiskSpace(sect) )
-			continue;
+			return;
 		const bool sectionUsesNops = (sect->type() == ld::Section::typeCode);
-		//fprintf(stderr, "file offset=0x%08llX, section %s\n", sect->fileOffset, sect->sectionName());
-		std::vector<const ld::Atom*>& atoms = sect->atoms;
-		bool lastAtomWasThumb = false;
-		for (std::vector<const ld::Atom*>::iterator ait = atoms.begin(); ait != atoms.end(); ++ait) {
-			const ld::Atom* atom = *ait;
+		//fprintf(stderr, "file offset=0x%08llX, section %s, atomCount=%lu\n", sect->fileOffset, sect->sectionName(), sect->atoms.size());
+		bool 		lastAtomWasThumb 		  = false;
+		bool 		lastAtomUsesNoOps 		  = false;
+		uint64_t 	fileOffsetOfEndOfLastAtom = sect->fileOffset;
+		for (const ld::Atom* atom : sect->atoms) {
 			if ( atom->definition() == ld::Atom::definitionProxy )
 				continue;
 			try {
-				uint64_t fileOffset = atom->finalAddress() - sect->address + sect->fileOffset;
+				uint64_t fileOffset    = atom->finalAddress() - sect->address + sect->fileOffset;
+				uint8_t* atomBufferLoc = &wholeBuffer[fileOffset];
 				// check for alignment padding between atoms
 				if ( (fileOffset != fileOffsetOfEndOfLastAtom) && lastAtomUsesNoOps ) {
-					this->copyNoOps(&wholeBuffer[fileOffsetOfEndOfLastAtom], &wholeBuffer[fileOffset], lastAtomWasThumb);
+					this->copyNoOps(&wholeBuffer[fileOffsetOfEndOfLastAtom], atomBufferLoc, lastAtomWasThumb);
 				}
 				// copy atom content
-				atom->copyRawContent(&wholeBuffer[fileOffset]);
+				atom->copyRawContent(atomBufferLoc);
 				// apply fix ups
-				this->applyFixUps(state, baseAddress, atom, &wholeBuffer[fileOffset]);
+				this->applyFixUps(state, baseAddress, atom, atomBufferLoc);
 				fileOffsetOfEndOfLastAtom = fileOffset+atom->size();
 				lastAtomUsesNoOps = sectionUsesNops;
 				lastAtomWasThumb = atom->isThumb();
 			}
 			catch (const char* msg) {
+				// applyFixUps() are now done in parallel, if there is an error, just save the last error
 				if ( atom->file() != NULL )
-					throwf("%s in '%s' from %s", msg, atom->name(), atom->safeFilePath());
+					asprintf((char**)&exception, "%s in '%s' from %s", msg, atom->name(), atom->safeFilePath());
 				else
-					throwf("%s in '%s'", msg, atom->name());
+					asprintf((char**)&exception, "%s in '%s'", msg, atom->name());
 			}
 		}
-	}
-	
+	});
+	if ( exception != nullptr )
+		throw exception;
+
 	if ( _options.verboseOptimizationHints() ) {
 		//fprintf(stderr, "ADRP optimized away:   %d\n", sAdrpNA);
 		//fprintf(stderr, "ADRPs changed to NOPs: %d\n", sAdrpNoped);
@@ -3185,7 +3485,7 @@ void OutputFile::writeAtoms(ld::Internal& state, uint8_t* wholeBuffer)
 			&& ! findSegment(state, getAddress(_threadedRebaseBindIndices.front()),
 							 &curSegStart, &curSegEnd, &curSegIndex) )
 			throw "binding address outside range of any segment";
-		
+
 		auto applyBind = [&](int64_t currentIndex, int64_t nextIndex) {
 			uint64_t currentAddress = getAddress(currentIndex);
 			uint64_t nextAddress = getAddress(nextIndex);
@@ -3379,34 +3679,81 @@ void OutputFile::writeAtoms(ld::Internal& state, uint8_t* wholeBuffer)
 		}
 	}
 
-	if ( _options.makeChainedFixups() ) {
+	if ( _hasChainedFixups ) {
 
-		// for firmware, chains are not page based.  We just make the chains as long as possible
-		if ( chainedPointerFormat() == DYLD_CHAINED_PTR_32_FIRMWARE ) {
+		// for firmware, chains are not page based.  We just make the chains as long as possible within a segment
+		if ( !_options.dyldOrKernelLoadsOutput()) {
+			const uint16_t pointer_format = chainedPointerFormat();
 			std::vector<uint32_t> startOffsets;
 			uint8_t* prevLoc = nullptr;
+			uint8_t* imageLogicalStart = nullptr;
+			uint64_t imageStartAddress = 0;
+			const ChainedFixupSegInfo* lastSegInfo = nullptr;
 			for (ChainedFixupSegInfo& segInfo : _chainedFixupSegments) {
-				//fprintf(stderr, "0x%08llX 0x%08llX %s\n", segInfo.startAddr, segInfo.endAddr-segInfo.startAddr, segInfo.name);
+				//fprintf(stderr, "addr=0x%08llX, size=0x%08llX, fileOffset=0x%08X %s\n", segInfo.startAddr, segInfo.endAddr-segInfo.startAddr, segInfo.fileOffset, segInfo.name);
 				uint8_t* segBufferStart = &wholeBuffer[segInfo.fileOffset];
 				uint8_t* pageBufferStart = segBufferStart;
+				if ( (imageLogicalStart == nullptr) && (strcmp(segInfo.name, "__TEXT") == 0) ) {
+					imageLogicalStart = segBufferStart;
+					imageStartAddress = segInfo.startAddr;
+				}
 				for (ChainedFixupPageInfo& pageInfo : segInfo.pages) {
 					//fprintf(stderr, "   fixup count: %lu\n", pageInfo.fixupOffsets.size());
 					for (uint16_t pageOffset : pageInfo.fixupOffsets) {
+						//fprintf(stderr, "     pageOffset=0x%04X\n", pageOffset);
 						uint8_t* loc = (uint8_t*)pageBufferStart + pageOffset;
-						if ( prevLoc == nullptr ) {
-							startOffsets.push_back(loc-wholeBuffer);
+						//fprintf(stderr, "     loc=%p, prevLoc=%p, *loc=0x%016llX\n", loc, prevLoc, *((uint64_t*)loc));
+						uint32_t startOffset;
+						if ( _options.chainedFixupsSectionUseVMOffsets() )
+							startOffset = segInfo.startAddr+pageBufferStart-segBufferStart+pageOffset-imageStartAddress;
+						else
+							startOffset = loc-imageLogicalStart;
+						if ( _options.chainedFixupsSectionUseVMOffsets() && (lastSegInfo != &segInfo) ) {
+							// for preload always start new chain in each segment
+							startOffsets.push_back(startOffset);
+							lastSegInfo = &segInfo;
+						}
+						else if ( prevLoc == nullptr ) {
+							startOffsets.push_back(startOffset);
 						}
 						else {
 							uint64_t delta = (uint8_t*)loc - (uint8_t*)prevLoc;
-							if ( delta < 255 ) {
-								// delta fits in 6-bit size of "next" field
-								((dyld_chained_ptr_32_firmware_rebase*)prevLoc)->next = delta/4;
-							}
-							else {
-								// need to start new chain
-								//fprintf(stderr, "delta=%lld\n", delta);
-								((dyld_chained_ptr_32_firmware_rebase*)prevLoc)->next = 0;
-								startOffsets.push_back(loc-wholeBuffer);
+							switch (pointer_format) {
+								case DYLD_CHAINED_PTR_ARM64E_KERNEL:
+									if ( delta < 0x1FFF ) {
+										// delta fits in 11-bit size of "next" field
+										((dyld_chained_ptr_arm64e_rebase*)prevLoc)->next = delta/4;	// note: 4-byte stride
+									}
+									else {
+										// need to start new chain
+										((dyld_chained_ptr_arm64e_rebase*)prevLoc)->next = 0;
+										startOffsets.push_back(startOffset);
+									}
+									break;
+								case DYLD_CHAINED_PTR_64_OFFSET:
+									if ( delta < 0x3FFF ) {
+										// delta fits in 12-bit size of "next" field
+										((dyld_chained_ptr_64_rebase*)prevLoc)->next = delta/4;
+									}
+									else {
+										// need to start new chain
+										((dyld_chained_ptr_64_rebase*)prevLoc)->next = 0;
+										startOffsets.push_back(startOffset);
+									}
+									break;
+								case DYLD_CHAINED_PTR_32_FIRMWARE:
+									if ( delta < 255 ) {
+										// delta fits in 6-bit size of "next" field
+										((dyld_chained_ptr_32_firmware_rebase*)prevLoc)->next = delta/4;
+									}
+									else {
+										// need to start new chain
+										((dyld_chained_ptr_32_firmware_rebase*)prevLoc)->next = 0;
+										startOffsets.push_back(startOffset);
+									}
+									break;
+								default:
+									assert(0 && "unknown pointer format for chain starts");
 							}
 						}
 						prevLoc = loc;
@@ -3422,9 +3769,9 @@ void OutputFile::writeAtoms(ld::Internal& state, uint8_t* wholeBuffer)
 					if ( sect->size < startsSectionSize )
 						throwf("pre-computed __chain_starts section too small");
 					dyld_chained_starts_offsets* startsSection = (dyld_chained_starts_offsets*)(&wholeBuffer[sect->fileOffset]);
-					startsSection->pointer_format = DYLD_CHAINED_PTR_32_FIRMWARE;
+					startsSection->pointer_format = pointer_format;
 					startsSection->starts_count   = startOffsets.size();
-					memcpy(startsSection->chain_starts, &startOffsets[0], startsArraySize);
+					memcpy(startsSection->chain_starts, startOffsets.data(), startsArraySize);
 				}
 			}
 		}
@@ -3447,12 +3794,20 @@ void OutputFile::writeAtoms(ld::Internal& state, uint8_t* wholeBuffer)
 							uint64_t delta = (uint8_t*)loc - (uint8_t*)prevLoc;
 							switch ( segInfo.pointerFormat ) {
 								case DYLD_CHAINED_PTR_ARM64E:
+								case DYLD_CHAINED_PTR_ARM64E_USERLAND:
+								case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
 									((dyld_chained_ptr_arm64e_rebase*)prevLoc)->next = delta/8;
-									assert(((dyld_chained_ptr_arm64e_rebase*)prevLoc)->next == delta/8 && "next out of range");
+									assert((((dyld_chained_ptr_arm64e_rebase*)prevLoc)->next * 8) == delta && "next out of range");
+									break;
+								case DYLD_CHAINED_PTR_ARM64E_KERNEL:
+								case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
+									((dyld_chained_ptr_arm64e_rebase*)prevLoc)->next = delta/4;
+									assert((((dyld_chained_ptr_arm64e_rebase*)prevLoc)->next * 4) == delta && "next out of range");
 									break;
 								case DYLD_CHAINED_PTR_64:
+								case DYLD_CHAINED_PTR_64_OFFSET:
 									((dyld_chained_ptr_64_rebase*)prevLoc)->next = delta/4;
-									assert(((dyld_chained_ptr_64_rebase*)prevLoc)->next == delta/4 && "next out of range");
+									assert((((dyld_chained_ptr_64_rebase*)prevLoc)->next * 4) == delta && "next out of range");
 									break;
 								case DYLD_CHAINED_PTR_32:
 									chain32bitPointers((dyld_chained_ptr_32_rebase*)prevLoc, (dyld_chained_ptr_32_rebase*)loc,
@@ -3474,6 +3829,7 @@ void OutputFile::writeAtoms(ld::Internal& state, uint8_t* wholeBuffer)
 						dyld_chained_fixups_header*     header    = (dyld_chained_fixups_header*)chainHeader;
 						dyld_chained_starts_in_image*   chains    = (dyld_chained_starts_in_image*)((uint8_t*)header + header->starts_offset);
 						dyld_chained_starts_in_segment* segChains = (dyld_chained_starts_in_segment*)((uint8_t*)chains + chains->seg_info_offset[segIndex]);
+						uint32_t						maxOverFlowCount = (segChains->size - offsetof(dyld_chained_starts_in_segment, page_start[segChains->page_count]))/sizeof(uint16_t);
 						for (uint16_t extraStart : pageInfo.chainOverflows ) {
 							if ( (segChains->page_start[pageIndex] & DYLD_CHAINED_PTR_START_MULTI) == 0 ) {
 								uint16_t first = segChains->page_start[pageIndex];
@@ -3485,6 +3841,7 @@ void OutputFile::writeAtoms(ld::Internal& state, uint8_t* wholeBuffer)
 							else
 								segChains->page_start[nextOverflowSlot++] = extraStart;
 						}
+						assert(nextOverflowSlot <= maxOverFlowCount);
 					}
 					pageBufferStart += segInfo.pageSize;
 					++pageIndex;
@@ -3535,40 +3892,43 @@ void OutputFile::chain32bitPointers(dyld_chained_ptr_32_rebase* prevLoc, dyld_ch
 	}
 
 	// delta is too far, see if we can steal non-pointer values
-	bool chainPossible = false;
-	dyld_chained_ptr_32_rebase* endZone = &finalLoc[-31];
-	for (dyld_chained_ptr_32_rebase* p = prevLoc; p != nullptr; p = farthestChainableLocation(p) ) {
-		if ( p >= endZone ) {
-			chainPossible = true;
-			break;
+	// <rdar://problem/70021762> Turn off stealing non-pointers for 32-bits chains
+	if  ( _options.stealPointersFixupChains() ) {
+		bool chainPossible = false;
+		dyld_chained_ptr_32_rebase* endZone = &finalLoc[-31];
+		for (dyld_chained_ptr_32_rebase* p = prevLoc; p != nullptr; p = farthestChainableLocation(p) ) {
+			if ( p >= endZone ) {
+				chainPossible = true;
+				break;
+			}
+		}
+		if ( chainPossible ) {
+			uint32_t bias = (0x04000000+_chainedFixupBinds.maxRebase())/2;
+			dyld_chained_ptr_32_rebase* curLoc = farthestChainableLocation(prevLoc);
+			// start location is a real pointer, so just set ->next
+			// all subsequent locations are non-pointers co-opted into the chain
+			uint32_t firstSteps = curLoc - prevLoc;
+			prevLoc->next = firstSteps;
+			while (curLoc < endZone) {
+				prevLoc = curLoc;
+				curLoc = farthestChainableLocation(prevLoc);
+				uint32_t steps = curLoc - prevLoc;
+				uint32_t value = *((uint32_t*)prevLoc);
+				prevLoc->bind = 0;
+				prevLoc->next = steps;
+				prevLoc->target = value + bias;
+				assert(prevLoc->next == steps);
+			}
+			uint32_t lastSteps = finalLoc - curLoc;
+			uint32_t value = *((uint32_t*)curLoc);
+			curLoc->bind = 0;
+			curLoc->next = lastSteps;
+			curLoc->target = value + bias;
+			assert(curLoc->next == lastSteps);
+			return;
 		}
 	}
-	if ( chainPossible ) {
-		uint32_t bias = (0x04000000+_chainedFixupBinds.maxRebase())/2;
-		dyld_chained_ptr_32_rebase* curLoc = farthestChainableLocation(prevLoc);
-		// start location is a real pointer, so just set ->next
-		// all subsequent locations are non-pointers co-opted into the chain
-		uint32_t firstSteps = curLoc - prevLoc;
-		prevLoc->next = firstSteps;
-		while (curLoc < endZone) {
-			prevLoc = curLoc;
-			curLoc = farthestChainableLocation(prevLoc);
-			uint32_t steps = curLoc - prevLoc;
-			uint32_t value = *((uint32_t*)prevLoc);
-			prevLoc->bind = 0;
-			prevLoc->next = steps;
-			prevLoc->target = value + bias;
-			assert(prevLoc->next == steps);
-		}
-		uint32_t lastSteps = finalLoc - curLoc;
-		uint32_t value = *((uint32_t*)curLoc);
-		curLoc->bind = 0;
-		curLoc->next = lastSteps;
-		curLoc->target = value + bias;
-		assert(curLoc->next == lastSteps);
-		return;
-	}
-	
+
 	// no way to make chain, add a new chain start
 	uint16_t newChainStartOffset = (uint8_t*)finalLoc - pageBufferStart;
 	ChainedFixupPageInfo& pageInfo = segInfo.pages[pageIndex];
@@ -3580,7 +3940,7 @@ void OutputFile::computeContentUUID(ld::Internal& state, uint8_t* wholeBuffer)
 {
 	const bool log = false;
 	if ( (_options.outputKind() != Options::kObjectFile) || state.someObjectFileHasDwarf ) {
-		uint8_t digest[CC_MD5_DIGEST_LENGTH];
+		uint8_t digest[CCSHA256_OUTPUT_SIZE];
 		std::vector<std::pair<uint64_t, uint64_t>> excludeRegions;
 		uint64_t bitcodeCmdOffset;
 		uint64_t bitcodeCmdEnd;
@@ -3648,40 +4008,60 @@ void OutputFile::computeContentUUID(ld::Internal& state, uint8_t* wholeBuffer)
 			excludeRegions.emplace_back(std::pair<uint64_t, uint64_t>(symbolTableCmdOffset, symbolTableCmdOffset+symbolTableCmdSize));
 			if ( log ) fprintf(stderr, "linkedit SegCmdOffset=0x%08llX, size=0x%08llX\n", symbolTableCmdOffset, symbolTableCmdSize);
 		}
+		const ccdigest_info* di = ccsha256_di();
+		ccdigest_di_decl(di, ctx);
+		ccdigest_init(di, ctx);
+		// rdar://problem/19487042 include the output leaf file name in the hash
+		const char* lastSlash = strrchr(_options.outputFilePath(), '/');
+		if ( lastSlash !=  NULL ) {
+			ccdigest_update(di, ctx, strlen(lastSlash), lastSlash);
+		}
+		// <rdar://problem/38679559> use train name when calculating a binary's UUID
+		const char* buildName = _options.buildContextName();
+		if ( buildName != NULL ) {
+			ccdigest_update(di, ctx, strlen(buildName), buildName);
+		}
+
 		if ( !excludeRegions.empty() ) {
-			CC_MD5_CTX md5state;
-			CC_MD5_Init(&md5state);
-			// rdar://problem/19487042 include the output leaf file name in the hash
-			const char* lastSlash = strrchr(_options.outputFilePath(), '/');
-			if ( lastSlash !=  NULL ) {
-				CC_MD5_Update(&md5state, lastSlash, strlen(lastSlash));
-			}
-			// <rdar://problem/38679559> use train name when calculating a binary's UUID
-			const char* buildName = _options.buildContextName();
-			if ( buildName != NULL ) {
-				CC_MD5_Update(&md5state, buildName, strlen(buildName));
-			}
+			// Work out which ranges of the file to measure, ignoring the exluded regions
 			std::sort(excludeRegions.begin(), excludeRegions.end());
+			std::vector<std::pair<uint64_t, uint64_t>> regionsToMeasure;
 			uint64_t checksumStart = 0;
 			for ( auto& region : excludeRegions ) {
 				uint64_t regionStart = region.first;
 				uint64_t regionEnd = region.second;
 				assert(checksumStart <= regionStart && regionStart <= regionEnd && "Region overlapped");
 				if ( log ) fprintf(stderr, "checksum 0x%08llX -> 0x%08llX\n", checksumStart, regionStart);
-				CC_MD5_Update(&md5state, &wholeBuffer[checksumStart], regionStart - checksumStart);
+				regionsToMeasure.emplace_back(checksumStart, regionStart - checksumStart);
 				checksumStart = regionEnd;
 			}
 			if ( checksumStart < _fileSize ) {
 				if ( log ) fprintf(stderr, "checksum 0x%08llX -> 0x%08llX\n", checksumStart, _fileSize);
-				CC_MD5_Update(&md5state, &wholeBuffer[checksumStart], _fileSize-checksumStart);
+				regionsToMeasure.emplace_back(checksumStart, _fileSize-checksumStart);
 			}
-			CC_MD5_Final(digest, &md5state);
-			if ( log ) fprintf(stderr, "uuid=%02X, %02X, %02X, %02X, %02X, %02X, %02X, %02X\n", digest[0], digest[1], digest[2],
-							   digest[3], digest[4], digest[5], digest[6],  digest[7]);
+
+			// Measure the ranges we want in parallel
+			struct Digest
+			{
+				uint8_t digest[CCSHA256_OUTPUT_SIZE];
+			};
+			__block std::vector<Digest> digests(regionsToMeasure.size());
+			dispatch_apply(regionsToMeasure.size(), DISPATCH_APPLY_AUTO, ^(size_t index) {
+				uint64_t startOffset = regionsToMeasure[index].first;
+				uint64_t size = regionsToMeasure[index].second;
+				CCDigest(kCCDigestSHA256, &wholeBuffer[startOffset], size, digests[index].digest);
+			});
+
+			// Merge the resuls in serial
+			ccdigest_update(di, ctx, digests.size() * sizeof(Digest), digests.data());
+		} else {
+			ccdigest_update(di, ctx, _fileSize, wholeBuffer);
 		}
-		else {
-			CC_MD5(wholeBuffer, _fileSize, digest);
-		}
+
+		ccdigest_final(di, ctx, digest);
+		if ( log ) fprintf(stderr, "uuid=%02X, %02X, %02X, %02X, %02X, %02X, %02X, %02X\n", digest[0], digest[1], digest[2],
+							 digest[3], digest[4], digest[5], digest[6],  digest[7]);
+
 		// <rdar://problem/6723729> LC_UUID uuids should conform to RFC 4122 UUID version 4 & UUID version 5 formats
 		digest[6] = ( digest[6] & 0x0F ) | ( 3 << 4 );
 		digest[8] = ( digest[8] & 0x3F ) | 0x80;
@@ -3703,7 +4083,6 @@ static void removePathAndExit(int sig)
 #else
 	fprintf(stderr, "%s should be unreachable on non-Apple OSs; please report this!", __func__);
 #endif
-	fprintf(stderr, "ld: interrupted\n");
 	// we are in a sig handler, don't do clean ups
 	_exit(1);
 }
@@ -3726,25 +4105,12 @@ void OutputFile::writeOutputFile(ld::Internal& state)
 	// Lastly, only delete existing file if it is a normal file (e.g. not /dev/null).
 	struct stat stat_buf;
 	bool outputIsRegularFile = false;
-	bool outputIsMappableFile = false;
 	if ( stat(_options.outputFilePath(), &stat_buf) != -1 ) {
 		if (stat_buf.st_mode & S_IFREG) {
 			outputIsRegularFile = true;
-			// <rdar://problem/12264302> Don't use mmap on non-hfs volumes
-#ifdef __APPLE__ // ld64-port
-			struct statfs fsInfo;
-			if ( statfs(_options.outputFilePath(), &fsInfo) != -1 ) {
-				if ( (strcmp(fsInfo.f_fstypename, "hfs") == 0) || (strcmp(fsInfo.f_fstypename, "apfs") == 0) ) {
-					(void)unlink(_options.outputFilePath());
-					outputIsMappableFile = true;
-				}
-			}
-			else {
-#endif /* __APPLE__ */
-				outputIsMappableFile = false;
-#ifdef __APPLE__ // ld64-port
-			}
-#endif /* __APPLE__ */
+
+			// <rdar://problem/72136053>
+			(void)unlink(_options.outputFilePath());
 		} 
 		else {
 			outputIsRegularFile = false;
@@ -3753,23 +4119,56 @@ void OutputFile::writeOutputFile(ld::Internal& state)
 	else {
 		// special files (pipes, devices, etc) must already exist
 		outputIsRegularFile = true;
-		// output file does not exist yet
+	}
+
+	// assume mappable by default
+	bool outputIsMappableFile = true;
+
+#if __arm64__
+	// <rdar://problem/66598213> work around VM limitation on Apple Silicon and use write() instead of mmap() to produce output file
+	outputIsMappableFile = false;
+#elif __x86_64__
+#ifndef kIsTranslated
+   #define kIsTranslated  0x4000000000000000ULL
+#endif
+#if defined(__APPLE__) && defined(_COMM_PAGE_CPU_CAPABILITIES64) // ld64-port
+	// <rdar://problem/70505306>
+	bool isTranslated = ((*(uint64_t*)_COMM_PAGE_CPU_CAPABILITIES64) & kIsTranslated);
+	if ( isTranslated ) {
+		outputIsMappableFile = false;
+	}
+#endif /* __APPLE__ && _COMM_PAGE_CPU_CAPABILITIES64 */
+#endif
+
+	// rdar://107066824 (ld64: provide an environment variable or so to switch to the
+	// allocate+pwrite writing mode (instead of mmap) on Intels)
+	if (getenv("LD_FORCE_PWRITE_FILE") != NULL)
+		outputIsMappableFile = false;
+
+	// rdar://106830469 (ld should make fewer statfs syscalls)
+	// do a statfs call only if LD_FORCE_PWRITE_FILE isn't set
+	if ( outputIsRegularFile && outputIsMappableFile ) {
+		// clear mappable file state, it will be set if fs is supported
+		outputIsMappableFile = false;
+
+		// check file system from the directory path, output file doesn't exist yet
 		char dirPath[PATH_MAX];
 		strcpy(dirPath, _options.outputFilePath());
 		char* end = strrchr(dirPath, '/');
-		if ( end != NULL ) {
+		if ( end != NULL )
 			end[1] = '\0';
+		else
+			strcpy(dirPath, "./");	// if no slashes path, then writing to cwd
 #ifdef __APPLE__ // ld64-port
-			struct statfs fsInfo;
-			if ( statfs(dirPath, &fsInfo) != -1 ) {
-				if ( (strcmp(fsInfo.f_fstypename, "hfs") == 0) || (strcmp(fsInfo.f_fstypename, "apfs") == 0) ) {
-					outputIsMappableFile = true;
-				}
+		struct statfs fsInfo;
+		if ( statfs(dirPath, &fsInfo) != -1 ) {
+			if ( (strcmp(fsInfo.f_fstypename, "hfs") == 0) || (strcmp(fsInfo.f_fstypename, "apfs") == 0) ) {
+				outputIsMappableFile = true;
 			}
-#endif /* __APPLE__ */
 		}
+#endif
 	}
-	
+
 	//fprintf(stderr, "outputIsMappableFile=%d, outputIsRegularFile=%d, path=%s\n", outputIsMappableFile, outputIsRegularFile, _options.outputFilePath());
 	
 	int fd;
@@ -3836,7 +4235,12 @@ void OutputFile::writeOutputFile(ld::Internal& state)
 	if ( _options.UUIDMode() == Options::kUUIDContent )
 		computeContentUUID(state, wholeBuffer);
 
+	// now that file output buffer is complete, if codesigned, compute each page's hash
+	if ( _hasCodeSignature )
+		_codeSignatureAtom->hash(wholeBuffer);
+
 	if ( outputIsRegularFile && outputIsMappableFile ) {
+		::close(fd);
 		if ( ::chmod(tmpOutput, permissions) == -1 ) {
 			unlink(tmpOutput);
 			throwf("can't set permissions on output file: %s, errno=%d", tmpOutput, errno);
@@ -3847,7 +4251,7 @@ void OutputFile::writeOutputFile(ld::Internal& state)
 		}
 	} 
 	else {
-		if ( ::write(fd, wholeBuffer, _fileSize) == -1 ) {
+		if ( ld::utils::write64(fd, wholeBuffer, _fileSize) == -1 ) {
 			throwf("can't write to output file: %s, errno=%d", _options.outputFilePath(), errno);
 		}
 		sDescriptorOfPathToRemove = -1;
@@ -3904,13 +4308,20 @@ private:
 	const std::set<const ld::Atom*>&  _set;
 };
 
+static bool shouldSetMachoSectionIndex(const ld::Internal::FinalSection* sect)
+{
+	return !sect->isSectionHidden() && (sect->type() != ld::Section::typeTentativeDefs);
+}
 
-void OutputFile::buildSymbolTable(ld::Internal& state)
+void OutputFile::partitionSymbolTable(ld::Internal& state)
 {
 	unsigned int machoSectionIndex = 0;
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit = state.sections.begin(); sit != state.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
-		bool setMachoSectionIndex = !sect->isSectionHidden() && (sect->type() != ld::Section::typeTentativeDefs);
+	for (ld::Internal::FinalSection* sect : state.sections) {
+		// record end of last __TEXT section encrypted iPhoneOS apps.
+		if ( _options.makeEncryptable() && (strcmp(sect->segmentName(), "__TEXT") == 0) && (strcmp(sect->sectionName(), "__oslogstring") != 0) ) {
+			_encryptedTEXTendOffset = pageAlign(sect->fileOffset + sect->size);
+		}
+		bool setMachoSectionIndex = shouldSetMachoSectionIndex(sect);
 		if ( setMachoSectionIndex ) 
 			++machoSectionIndex;
 		for (std::vector<const ld::Atom*>::iterator ait = sect->atoms.begin(); ait != sect->atoms.end(); ++ait) {
@@ -3919,7 +4330,7 @@ void OutputFile::buildSymbolTable(ld::Internal& state)
 				(const_cast<ld::Atom*>(atom))->setMachoSection(machoSectionIndex);
 			else if ( sect->type() == ld::Section::typeMachHeader )
 				(const_cast<ld::Atom*>(atom))->setMachoSection(1); // __mh_execute_header is not in any section by needs n_sect==1
-			else if ( sect->type() == ld::Section::typeLastSection )
+			else if ( sect->type() == ld::Section::typeLastSection || sect->type() == ld::Section::typeLastContentSection )
 				(const_cast<ld::Atom*>(atom))->setMachoSection(machoSectionIndex); // use section index of previous section
 			else if ( sect->type() == ld::Section::typeFirstSection )
 				(const_cast<ld::Atom*>(atom))->setMachoSection(machoSectionIndex+1); // use section index of next section
@@ -3928,8 +4339,14 @@ void OutputFile::buildSymbolTable(ld::Internal& state)
 			if ( _options.outputKind() == Options::kObjectFile ) {
 				if ( (_options.architecture() == CPU_TYPE_X86_64)
 				  || (_options.architecture() == CPU_TYPE_ARM64)
-				   ) {
-					// x86_64 .o files need labels on anonymous literal strings
+#if SUPPORT_ARCH_arm64_32
+				  || (_options.architecture() == CPU_TYPE_ARM64_32)
+#endif
+#if SUPPORT_ARCH_riscv32
+				  || (_options.architecture() == CPU_TYPE_RISCV32)
+#endif
+					) {
+					// .o files need labels on anonymous literal strings
 					if ( (sect->type() == ld::Section::typeCString) && (atom->combine() == ld::Atom::combineByNameAndContent) ) {
 						(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableIn);
 						_localAtoms.push_back(atom);
@@ -3977,8 +4394,12 @@ void OutputFile::buildSymbolTable(ld::Internal& state)
 					_importedAtoms.push_back(atom);
 				// scope of proxies are usually linkage unit, so done
 				// if scope is global, we need to re-export it too
-				if ( atom->scope() == ld::Atom::scopeGlobal )
+				if ( atom->scope() == ld::Atom::scopeGlobal ) {
 					_exportedAtoms.push_back(atom);
+					// <rdar://problem/69955069> re-exported weak-def symbol should set MH_WEAK_DEFINES
+					if ( atom->combine() == ld::Atom::combineByName )
+						this->reExportsWeakDefSymbols = true;
+				}
 				continue;
 			}
 			if ( atom->symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages ) {
@@ -3995,11 +4416,11 @@ void OutputFile::buildSymbolTable(ld::Internal& state)
 			
 			if ( (atom->definition() == ld::Atom::definitionTentative) && (_options.outputKind() == Options::kObjectFile) ) {
 				if ( _options.makeTentativeDefinitionsReal() ) {
-					// -r -d turns tentative defintions into real def
+					// -r -d turns tentative definitions into real def
 					_exportedAtoms.push_back(atom);
 				}
 				else {
-					// in mach-o object files tentative defintions are stored like undefined symbols
+					// in mach-o object files tentative definitions are stored like undefined symbols
 					_importedAtoms.push_back(atom);
 				}
 				continue;
@@ -4007,12 +4428,25 @@ void OutputFile::buildSymbolTable(ld::Internal& state)
 
 			switch ( atom->scope() ) {
 				case ld::Atom::scopeTranslationUnit:
-					if ( _options.keepLocalSymbol(atom->name()) ) {	
+					if ( _options.keepLocalSymbol(atom->name()) ) {
 						_localAtoms.push_back(atom);
 					}
 					else {
 						if ( _options.outputKind() == Options::kObjectFile ) {
-							(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableInWithRandomAutoStripLabel);
+							bool stripSymbol = true;
+							std::vector<const ld::Atom*>::iterator aitNext = ait;
+							aitNext++;
+							if ( aitNext != sect->atoms.end() ) {
+								const ld::Atom* nextAtom = *aitNext;
+								// <rdar://86104825> Do not strip symbol if its alt_entry alias has global visibility
+								if ( _symbolTableAtom->isAltEntry(nextAtom) ) {
+									if ( nextAtom->scope() == ld::Atom::scopeGlobal )
+										stripSymbol = false;
+								}
+							}
+
+							if ( stripSymbol )
+								(const_cast<ld::Atom*>(atom))->setSymbolTableInclusion(ld::Atom::symbolTableInWithRandomAutoStripLabel);
 							_localAtoms.push_back(atom);
 						}
 						else
@@ -4154,6 +4588,37 @@ void OutputFile::buildSymbolTable(ld::Internal& state)
 	}
 }
 
+void OutputFile::assignSymbolIndexes(ld::Internal& state)
+{
+	// assign symbol indexes to `Atom::_outputSymbolIndex`
+
+	// set `Atom::_outputSymbolIndex` for all global symbols
+	uint32_t localsCount = state.stabs.size() + _localAtoms.size();
+	uint32_t symbolIndex = localsCount; // reserve space for local symbols
+	_globalSymbolsStartIndex = localsCount;
+	for (const ld::Atom* atom : _exportedAtoms) {
+		atom->setOutputSymbolIndex(symbolIndex++);
+	}
+	_globalSymbolsCount = symbolIndex - _globalSymbolsStartIndex;
+
+	// set `Atom::_outputSymbolIndex` for all undefined (imported) symbols
+	_importSymbolsStartIndex = symbolIndex;
+	for (const ld::Atom* atom : _importedAtoms) {
+		atom->setOutputSymbolIndex(symbolIndex++);
+	}
+	_importSymbolsCount = symbolIndex - _importSymbolsStartIndex;
+
+	// go back to start and make `Atom::_outputSymbolIndex` for all local symbols
+	_localSymbolsStartIndex = 0;
+	symbolIndex = 0;
+	for (const ld::Atom* atom : _localAtoms) {
+		if ( _options.removeEHLabels() && (atom->contentType() == ld::Atom::typeCFI) )
+			continue;
+		atom->setOutputSymbolIndex(symbolIndex++);
+	}
+	_localSymbolsCount = symbolIndex;
+}
+
 void OutputFile::addPreloadLinkEdit(ld::Internal& state)
 {
 	switch ( _options.architecture() ) {
@@ -4200,7 +4665,7 @@ void OutputFile::addPreloadLinkEdit(ld::Internal& state)
 				indirectSymbolTableSection = state.addAtom(*_indirectSymbolTableAtom);
 				_symbolTableAtom = new SymbolTableAtom<x86_64>(_options, state, *this);
 				symbolTableSection = state.addAtom(*_symbolTableAtom);
-				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 4);
+				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 8);
 				stringPoolSection = state.addAtom(*_stringPoolAtom);
 			}
 			break;
@@ -4216,7 +4681,7 @@ void OutputFile::addPreloadLinkEdit(ld::Internal& state)
 				externalRelocationsSection = state.addAtom(*_externalRelocsAtom);
 			}
 			if ( _hasDataInCodeInfo ) {
-				_dataInCodeAtom = new DataInCodeAtom<x86_64>(_options, state, *this);
+				_dataInCodeAtom = new DataInCodeAtom<arm>(_options, state, *this);
 				dataInCodeSection = state.addAtom(*_dataInCodeAtom);
 			}
 			if ( _hasSymbolTable ) {
@@ -4248,6 +4713,54 @@ void OutputFile::addPreloadLinkEdit(ld::Internal& state)
 				indirectSymbolTableSection = state.addAtom(*_indirectSymbolTableAtom);
 				_symbolTableAtom = new SymbolTableAtom<arm64>(_options, state, *this);
 				symbolTableSection = state.addAtom(*_symbolTableAtom);
+				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 8);
+				stringPoolSection = state.addAtom(*_stringPoolAtom);
+			}
+			break;
+#endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			if ( _hasLocalRelocations ) {
+				_localRelocsAtom = new LocalRelocationsAtom<arm64_32>(_options, state, *this);
+				localRelocationsSection = state.addAtom(*_localRelocsAtom);
+			}
+			if ( _hasExternalRelocations ) {
+				_externalRelocsAtom = new ExternalRelocationsAtom<arm64_32>(_options, state, *this);
+				externalRelocationsSection = state.addAtom(*_externalRelocsAtom);
+			}
+			if ( _hasDataInCodeInfo ) {
+				_dataInCodeAtom = new DataInCodeAtom<x86_64>(_options, state, *this);
+				dataInCodeSection = state.addAtom(*_dataInCodeAtom);
+			}
+			if ( _hasSymbolTable ) {
+				_indirectSymbolTableAtom = new IndirectSymbolTableAtom<arm64_32>(_options, state, *this);
+				indirectSymbolTableSection = state.addAtom(*_indirectSymbolTableAtom);
+				_symbolTableAtom = new SymbolTableAtom<arm64_32>(_options, state, *this);
+				symbolTableSection = state.addAtom(*_symbolTableAtom);
+				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 4);
+				stringPoolSection = state.addAtom(*_stringPoolAtom);
+			}
+			break;
+#endif
+#if SUPPORT_ARCH_riscv32
+		case CPU_TYPE_RISCV32:
+			if ( _hasLocalRelocations ) {
+				_localRelocsAtom = new LocalRelocationsAtom<riscv32>(_options, state, *this);
+				localRelocationsSection = state.addAtom(*_localRelocsAtom);
+			}
+			if ( _hasExternalRelocations ) {
+				_externalRelocsAtom = new ExternalRelocationsAtom<riscv32>(_options, state, *this);
+				externalRelocationsSection = state.addAtom(*_externalRelocsAtom);
+			}
+			if ( _hasDataInCodeInfo ) {
+				_dataInCodeAtom = new DataInCodeAtom<riscv32>(_options, state, *this);
+				dataInCodeSection = state.addAtom(*_dataInCodeAtom);
+			}
+			if ( _hasSymbolTable ) {
+				_indirectSymbolTableAtom = new IndirectSymbolTableAtom<riscv32>(_options, state, *this);
+				indirectSymbolTableSection = state.addAtom(*_indirectSymbolTableAtom);
+				_symbolTableAtom = new SymbolTableAtom<riscv32>(_options, state, *this);
+				symbolTableSection = state.addAtom(*_symbolTableAtom);
 				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 4);
 				stringPoolSection = state.addAtom(*_stringPoolAtom);
 			}
@@ -4267,6 +4780,7 @@ void OutputFile::addLinkEdit(ld::Internal& state)
 		return addPreloadLinkEdit(state);
 	
 	switch ( _options.architecture() ) {
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case CPU_TYPE_POWERPC:
 			if ( _hasSectionRelocations ) {
 				_sectionsRelocationsAtom = new SectionRelocationsAtom<ppc>(_options, state, *this);
@@ -4323,6 +4837,7 @@ void OutputFile::addLinkEdit(ld::Internal& state)
 				stringPoolSection = state.addAtom(*_stringPoolAtom);
 			}
 			break;
+#endif // SUPPORT_ARCH_ppc
 #if SUPPORT_ARCH_i386
 		case CPU_TYPE_I386:
 			if ( _hasSectionRelocations ) {
@@ -4389,6 +4904,10 @@ void OutputFile::addLinkEdit(ld::Internal& state)
 				indirectSymbolTableSection = state.addAtom(*_indirectSymbolTableAtom);
 				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 4);
 				stringPoolSection = state.addAtom(*_stringPoolAtom);
+			}
+			if ( _hasCodeSignature ) {
+				_codeSignatureAtom = new CodeSignatureAtom(_options, state, *this);
+				codeSignatureSection = state.addAtom(*_codeSignatureAtom);
 			}
 			break;
 #endif
@@ -4459,6 +4978,10 @@ void OutputFile::addLinkEdit(ld::Internal& state)
 				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 8);
 				stringPoolSection = state.addAtom(*_stringPoolAtom);
 			}
+			if ( _hasCodeSignature ) {
+				_codeSignatureAtom = new CodeSignatureAtom(_options, state, *this);
+				codeSignatureSection = state.addAtom(*_codeSignatureAtom);
+			}
 			break;
 #endif
 #if SUPPORT_ARCH_arm_any
@@ -4528,6 +5051,10 @@ void OutputFile::addLinkEdit(ld::Internal& state)
 				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 4);
 				stringPoolSection = state.addAtom(*_stringPoolAtom);
 			}
+			if ( _hasCodeSignature ) {
+				_codeSignatureAtom = new CodeSignatureAtom(_options, state, *this);
+				codeSignatureSection = state.addAtom(*_codeSignatureAtom);
+			}
 			break;
 #endif
 #if SUPPORT_ARCH_arm64
@@ -4594,67 +5121,164 @@ void OutputFile::addLinkEdit(ld::Internal& state)
 			if ( _hasSymbolTable ) {
 				_indirectSymbolTableAtom = new IndirectSymbolTableAtom<arm64>(_options, state, *this);
 				indirectSymbolTableSection = state.addAtom(*_indirectSymbolTableAtom);
-				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 4);
+				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 8);
 				stringPoolSection = state.addAtom(*_stringPoolAtom);
+			}
+			if ( _hasCodeSignature ) {
+				_codeSignatureAtom = new CodeSignatureAtom(_options, state, *this);
+				codeSignatureSection = state.addAtom(*_codeSignatureAtom);
 			}
 			break;
 #endif
-		case CPU_TYPE_POWERPC64:
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
 			if ( _hasSectionRelocations ) {
-				_sectionsRelocationsAtom = new SectionRelocationsAtom<ppc64>(_options, state, *this);
+				_sectionsRelocationsAtom = new SectionRelocationsAtom<arm64_32>(_options, state, *this);
 				sectionRelocationsSection = state.addAtom(*_sectionsRelocationsAtom);
 			}
+			if ( _hasChainedFixups ) {
+				_chainedInfoAtom = new ChainedInfoAtom<arm64_32>(_options, state, *this);
+				chainInfoSection = state.addAtom(*_chainedInfoAtom);
+			}
+			if ( _hasExportsTrie ) {
+				_exportInfoAtom = new ExportInfoAtom<arm64_32>(_options, state, *this);
+				exportSection = state.addAtom(*_exportInfoAtom);
+			}
 			if ( _hasDyldInfo ) {
-				_rebasingInfoAtom = new RebaseInfoAtom<ppc64>(_options, state, *this);
+				_rebasingInfoAtom = new RebaseInfoAtom<arm64_32>(_options, state, *this);
 				rebaseSection = state.addAtom(*_rebasingInfoAtom);
-
-				_bindingInfoAtom = new BindingInfoAtom<ppc64>(_options, state, *this);
+				
+				_bindingInfoAtom = new BindingInfoAtom<arm64_32>(_options, state, *this);
 				bindingSection = state.addAtom(*_bindingInfoAtom);
-
-				_weakBindingInfoAtom = new WeakBindingInfoAtom<ppc64>(_options, state, *this);
+				
+				_weakBindingInfoAtom = new WeakBindingInfoAtom<arm64_32>(_options, state, *this);
 				weakBindingSection = state.addAtom(*_weakBindingInfoAtom);
-
-				_lazyBindingInfoAtom = new LazyBindingInfoAtom<ppc64>(_options, state, *this);
+				
+				_lazyBindingInfoAtom = new LazyBindingInfoAtom<arm64_32>(_options, state, *this);
 				lazyBindingSection = state.addAtom(*_lazyBindingInfoAtom);
-
-				_exportInfoAtom = new ExportInfoAtom<ppc64>(_options, state, *this);
+				
+				_exportInfoAtom = new ExportInfoAtom<arm64_32>(_options, state, *this);
 				exportSection = state.addAtom(*_exportInfoAtom);
 			}
 			if ( _hasLocalRelocations ) {
-				_localRelocsAtom = new LocalRelocationsAtom<ppc64>(_options, state, *this);
+				_localRelocsAtom = new LocalRelocationsAtom<arm64_32>(_options, state, *this);
 				localRelocationsSection = state.addAtom(*_localRelocsAtom);
 			}
 			if  ( _hasSplitSegInfo ) {
-				_splitSegInfoAtom = new SplitSegInfoV1Atom<ppc64>(_options, state, *this);
+				if ( _options.sharedRegionEncodingV2() )
+					_splitSegInfoAtom = new SplitSegInfoV2Atom<arm64_32>(_options, state, *this);
+				else
+					_splitSegInfoAtom = new SplitSegInfoV1Atom<arm64_32>(_options, state, *this);
 				splitSegInfoSection = state.addAtom(*_splitSegInfoAtom);
 			}
 			if ( _hasFunctionStartsInfo ) {
-				_functionStartsAtom = new FunctionStartsAtom<ppc64>(_options, state, *this);
+				_functionStartsAtom = new FunctionStartsAtom<arm64_32>(_options, state, *this);
 				functionStartsSection = state.addAtom(*_functionStartsAtom);
 			}
 			if ( _hasDataInCodeInfo ) {
-				_dataInCodeAtom = new DataInCodeAtom<ppc64>(_options, state, *this);
+				_dataInCodeAtom = new DataInCodeAtom<arm64_32>(_options, state, *this);
 				dataInCodeSection = state.addAtom(*_dataInCodeAtom);
 			}
 			if ( _hasOptimizationHints ) {
-				_optimizationHintsAtom = new OptimizationHintsAtom<ppc64>(_options, state, *this);
+				_optimizationHintsAtom = new OptimizationHintsAtom<arm64_32>(_options, state, *this);
 				optimizationHintsSection = state.addAtom(*_optimizationHintsAtom);
 			}
 			if ( _hasSymbolTable ) {
-				_symbolTableAtom = new SymbolTableAtom<ppc64>(_options, state, *this);
+				_symbolTableAtom = new SymbolTableAtom<arm64_32>(_options, state, *this);
 				symbolTableSection = state.addAtom(*_symbolTableAtom);
 			}
 			if ( _hasExternalRelocations ) {
-				_externalRelocsAtom = new ExternalRelocationsAtom<ppc64>(_options, state, *this);
+				_externalRelocsAtom = new ExternalRelocationsAtom<arm64_32>(_options, state, *this);
 				externalRelocationsSection = state.addAtom(*_externalRelocsAtom);
 			}
 			if ( _hasSymbolTable ) {
-				_indirectSymbolTableAtom = new IndirectSymbolTableAtom<ppc64>(_options, state, *this);
+				_indirectSymbolTableAtom = new IndirectSymbolTableAtom<arm64_32>(_options, state, *this);
 				indirectSymbolTableSection = state.addAtom(*_indirectSymbolTableAtom);
 				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 4);
 				stringPoolSection = state.addAtom(*_stringPoolAtom);
 			}
+			if ( _hasCodeSignature ) {
+				_codeSignatureAtom = new CodeSignatureAtom(_options, state, *this);
+				codeSignatureSection = state.addAtom(*_codeSignatureAtom);
+			}
 			break;
+#endif
+#if SUPPORT_ARCH_riscv32
+		case CPU_TYPE_RISCV32:
+			if ( _hasSectionRelocations ) {
+				_sectionsRelocationsAtom = new SectionRelocationsAtom<riscv32>(_options, state, *this);
+				sectionRelocationsSection = state.addAtom(*_sectionsRelocationsAtom);
+			}
+			if ( _hasChainedFixups ) {
+				_chainedInfoAtom = new ChainedInfoAtom<riscv32>(_options, state, *this);
+				chainInfoSection = state.addAtom(*_chainedInfoAtom);
+			}
+			if ( _hasExportsTrie ) {
+				_exportInfoAtom = new ExportInfoAtom<riscv32>(_options, state, *this);
+				exportSection = state.addAtom(*_exportInfoAtom);
+			}
+			if ( _hasDyldInfo ) {
+				_rebasingInfoAtom = new RebaseInfoAtom<riscv32>(_options, state, *this);
+				rebaseSection = state.addAtom(*_rebasingInfoAtom);
+				
+				_bindingInfoAtom = new BindingInfoAtom<riscv32>(_options, state, *this);
+				bindingSection = state.addAtom(*_bindingInfoAtom);
+				
+				_weakBindingInfoAtom = new WeakBindingInfoAtom<riscv32>(_options, state, *this);
+				weakBindingSection = state.addAtom(*_weakBindingInfoAtom);
+				
+				_lazyBindingInfoAtom = new LazyBindingInfoAtom<riscv32>(_options, state, *this);
+				lazyBindingSection = state.addAtom(*_lazyBindingInfoAtom);
+				
+				_exportInfoAtom = new ExportInfoAtom<riscv32>(_options, state, *this);
+				exportSection = state.addAtom(*_exportInfoAtom);
+			}
+			if ( _hasLocalRelocations ) {
+				_localRelocsAtom = new LocalRelocationsAtom<riscv32>(_options, state, *this);
+				localRelocationsSection = state.addAtom(*_localRelocsAtom);
+			}
+#ifdef NOT_NOW
+			if  ( _hasSplitSegInfo ) {
+				if ( _options.sharedRegionEncodingV2() )
+					_splitSegInfoAtom = new SplitSegInfoV2Atom<riscv32>(_options, state, *this);
+				else
+					_splitSegInfoAtom = new SplitSegInfoV1Atom<riscv32>(_options, state, *this);
+				splitSegInfoSection = state.addAtom(*_splitSegInfoAtom);
+			}
+#endif
+			if ( _hasFunctionStartsInfo ) {
+				_functionStartsAtom = new FunctionStartsAtom<riscv32>(_options, state, *this);
+				functionStartsSection = state.addAtom(*_functionStartsAtom);
+			}
+			if ( _hasDataInCodeInfo ) {
+				_dataInCodeAtom = new DataInCodeAtom<riscv32>(_options, state, *this);
+				dataInCodeSection = state.addAtom(*_dataInCodeAtom);
+			}
+			if ( _hasOptimizationHints ) {
+				_optimizationHintsAtom = new OptimizationHintsAtom<riscv32>(_options, state, *this);
+				optimizationHintsSection = state.addAtom(*_optimizationHintsAtom);
+			}
+			if ( _hasSymbolTable ) {
+				_symbolTableAtom = new SymbolTableAtom<riscv32>(_options, state, *this);
+				symbolTableSection = state.addAtom(*_symbolTableAtom);
+			}
+			if ( _hasExternalRelocations ) {
+				_externalRelocsAtom = new ExternalRelocationsAtom<riscv32>(_options, state, *this);
+				externalRelocationsSection = state.addAtom(*_externalRelocsAtom);
+			}
+			if ( _hasSymbolTable ) {
+				_indirectSymbolTableAtom = new IndirectSymbolTableAtom<riscv32>(_options, state, *this);
+				indirectSymbolTableSection = state.addAtom(*_indirectSymbolTableAtom);
+				_stringPoolAtom = new StringPoolAtom(_options, state, *this, 4);
+				stringPoolSection = state.addAtom(*_stringPoolAtom);
+			}
+			if ( _hasCodeSignature ) {
+				_codeSignatureAtom = new CodeSignatureAtom(_options, state, *this);
+				codeSignatureSection = state.addAtom(*_codeSignatureAtom);
+			}
+			break;
+#endif // SUPPORT_ARCH_riscv32
+
 		default:
 			throw "unknown architecture";
 	}
@@ -4681,20 +5305,24 @@ void OutputFile::addLoadCommands(ld::Internal& state)
 			headerAndLoadCommandsSection = state.addAtom(*_headersAndLoadCommandAtom);
 			break;
 #endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			_headersAndLoadCommandAtom = new HeaderAndLoadCommandsAtom<arm64_32>(_options, state, *this);
+			headerAndLoadCommandsSection = state.addAtom(*_headersAndLoadCommandAtom);
+			break;
+#endif
 #if SUPPORT_ARCH_i386
 		case CPU_TYPE_I386:
 			_headersAndLoadCommandAtom = new HeaderAndLoadCommandsAtom<x86>(_options, state, *this);
 			headerAndLoadCommandsSection = state.addAtom(*_headersAndLoadCommandAtom);
 			break;
 #endif
-		case CPU_TYPE_POWERPC:
-			_headersAndLoadCommandAtom = new HeaderAndLoadCommandsAtom<ppc>(_options, state, *this);
+#if SUPPORT_ARCH_riscv32
+		case CPU_TYPE_RISCV32:
+			_headersAndLoadCommandAtom = new HeaderAndLoadCommandsAtom<riscv32>(_options, state, *this);
 			headerAndLoadCommandsSection = state.addAtom(*_headersAndLoadCommandAtom);
 			break;
-		case CPU_TYPE_POWERPC64:
-			_headersAndLoadCommandAtom = new HeaderAndLoadCommandsAtom<ppc64>(_options, state, *this);
-			headerAndLoadCommandsSection = state.addAtom(*_headersAndLoadCommandAtom);
-			break;
+#endif
 		default:
 			throw "unknown architecture";
 	}
@@ -4734,6 +5362,54 @@ uint32_t OutputFile::dylibToOrdinal(const ld::dylib::File* dylib) const
 
 void OutputFile::buildDylibOrdinalMapping(ld::Internal& state)
 {
+	OrderedMap<std::string_view,  generic::dylib::File*> syntheticDylibs;
+	Set<const generic::dylib::File*> potentiallyDeadDylibs;
+
+	// Scan through all import atoms looking for redirects
+	for (const ld::Internal::FinalSection* sect : state.sections) {
+		if ( sect->type() != ld::Section::typeImportProxies) { continue; }
+		for (const ld::Atom* rawAtom: sect->atoms) {
+			auto atom = dynamic_cast<const generic::dylib::ExportAtom*>(rawAtom);
+			if (!atom || !atom->installname()) { continue; }
+
+			generic::dylib::File* newFile = nullptr;
+			auto i = syntheticDylibs.find(atom->installname());
+			if (i == syntheticDylibs.end()) {
+				auto file = dynamic_cast<const generic::dylib::File*>(atom->file());
+				newFile = file->createSyntheticDylib(atom->installname(), atom->compat_version());
+				syntheticDylibs[atom->installname()] = newFile;
+				potentiallyDeadDylibs.insert(file);
+			} else {
+				newFile = i->second;
+			}
+			newFile->addExportedSymbol(atom);
+		}
+	}
+
+	// CHeck back through the symbol sources to see if anything still points at them, and remove them from potentially dead dylibs
+	for (const ld::Internal::FinalSection* sect : state.sections) {
+		if ( sect->type() != ld::Section::typeImportProxies) { continue; }
+		for (const ld::Atom* rawAtom: sect->atoms) {
+			auto atom = dynamic_cast<const generic::dylib::ExportAtom*>(rawAtom);
+			if ( !atom ) continue;
+			auto file = dynamic_cast<const generic::dylib::File*>(atom->file());
+			potentiallyDeadDylibs.erase(file);
+		}
+	}
+
+	std::vector<ld::dylib::File*> dylibs;
+	for (auto& dylib : state.dylibs) {
+		// Any dylibs still in potentiallyDeadDylibs are dead, filter those out
+		auto file = dynamic_cast<const generic::dylib::File*>(dylib);
+		if (potentiallyDeadDylibs.count(file) != 0) { continue; }
+		dylibs.push_back(dylib);
+	}
+
+	// Add any synthetic dylibs to the end of the load list
+	for (auto& dylib : syntheticDylibs) {
+		dylibs.push_back(dylib.second);
+	}
+
 	// count non-public re-exported dylibs
 	unsigned int nonPublicReExportCount = 0;
 	for (std::vector<ld::dylib::File*>::iterator it = state.dylibs.begin(); it != state.dylibs.end(); ++it) {
@@ -4741,12 +5417,11 @@ void OutputFile::buildDylibOrdinalMapping(ld::Internal& state)
 		if ( aDylib->willBeReExported() && ! aDylib->hasPublicInstallName() ) 
 			++nonPublicReExportCount;
 	}
-	
+
 	// look at each dylib supplied in state
-	__block std::unordered_map<const char*, ld::dylib::File*, CStringHash, CStringEquals> allReExports;
+	__block CStringMap<ld::dylib::File*> allReExports;
 	bool hasReExports = false;
-	bool haveLazyDylibs = false;
-	for (std::vector<ld::dylib::File*>::iterator it = state.dylibs.begin(); it != state.dylibs.end(); ++it) {
+	for (std::vector<ld::dylib::File*>::iterator it = dylibs.begin(); it != dylibs.end(); ++it) {
 		ld::dylib::File* aDylib = *it;
 		int ordinal;
 		if ( aDylib == state.bundleLoader ) {
@@ -4755,10 +5430,6 @@ void OutputFile::buildDylibOrdinalMapping(ld::Internal& state)
 		else if ( this->hasOrdinalForInstallPath(aDylib->installPath(), &ordinal) ) {
 			// already have a dylib with that install path, map all uses to that ordinal
 			_dylibToOrdinal[aDylib] = ordinal;
-		}
-		else if ( aDylib->willBeLazyLoadedDylib() ) {
-			// all lazy dylib need to be at end of ordinals
-			haveLazyDylibs = true;
 		}
 		else if ( aDylib->willBeReExported() && ! aDylib->hasPublicInstallName() && (nonPublicReExportCount >= 2) ) {
 			_dylibsToLoad.push_back(aDylib);
@@ -4784,29 +5455,8 @@ void OutputFile::buildDylibOrdinalMapping(ld::Internal& state)
 			});
 		}
 	}
-	if ( haveLazyDylibs ) {
-		// second pass to determine ordinals for lazy loaded dylibs
-		for (std::vector<ld::dylib::File*>::iterator it = state.dylibs.begin(); it != state.dylibs.end(); ++it) {
-			ld::dylib::File* aDylib = *it;
-			if ( aDylib->willBeLazyLoadedDylib() ) {
-				int ordinal;
-				if ( this->hasOrdinalForInstallPath(aDylib->installPath(), &ordinal) ) {
-					// already have a dylib with that install path, map all uses to that ordinal
-					_dylibToOrdinal[aDylib] = ordinal;
-				}
-				else {
-					// first time this install path seen, create new ordinal
-					_dylibsToLoad.push_back(aDylib);
-					_dylibToOrdinal[aDylib] = _dylibsToLoad.size();
-				}
-			}
-		}
-	}
+
 	_noReExportedDylibs = !hasReExports;
-	//fprintf(stderr, "dylibs:\n");
-	//for (std::map<const ld::dylib::File*, int>::const_iterator it = _dylibToOrdinal.begin(); it != _dylibToOrdinal.end(); ++it) {
-	//	fprintf(stderr, " %p ord=%u, install_name=%s\n",it->first, it->second, it->first->installPath());
-	//}
 }
 
 uint32_t OutputFile::lazyBindingInfoOffsetForLazyPointerAddress(uint64_t lpAddress)
@@ -4819,20 +5469,20 @@ void OutputFile::setLazyBindingInfoOffset(uint64_t lpAddress, uint32_t lpInfoOff
 	_lazyPointerAddressToInfoOffset[lpAddress] = lpInfoOffset;
 }
 
-int OutputFile::compressedOrdinalForAtom(const ld::Atom* target)
+int OutputFile::compressedOrdinalForAtom(const ld::Atom* target) const
 {
 	// flat namespace images use zero for all ordinals
 	if ( _options.nameSpace() != Options::kTwoLevelNameSpace )
 		return BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
 
 	// handle -interposable
-	if ( target->definition() == ld::Atom::definitionRegular )
+	if ( (target->definition() == ld::Atom::definitionRegular) || (target->definition() == ld::Atom::definitionTentative) )
 		return BIND_SPECIAL_DYLIB_SELF;
 
 	// regular ordinal
 	const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(target->file());
 	if ( dylib != NULL ) {
-		std::map<const ld::dylib::File*, int>::iterator pos = _dylibToOrdinal.find(dylib);
+		std::map<const ld::dylib::File*, int>::const_iterator pos = _dylibToOrdinal.find(dylib);
 		if ( pos != _dylibToOrdinal.end() )
 			return pos->second;
 		assert(0 && "dylib not assigned ordinal");
@@ -4840,7 +5490,7 @@ int OutputFile::compressedOrdinalForAtom(const ld::Atom* target)
 	
 	// handle undefined dynamic_lookup
 	if ( _options.undefinedTreatment() == Options::kUndefinedDynamicLookup ) {
-		if ( _options.sharedRegionEligible() )
+		if ( _options.sharedRegionEligible() && (_options.outputKind() != Options::kKextBundle) )
 			throwf("-undefined dynamic_lookup cannot be used to find '%s' in dylib in dyld shared cache", target->name());
 		return BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
 	}
@@ -4849,7 +5499,7 @@ int OutputFile::compressedOrdinalForAtom(const ld::Atom* target)
 	if ( _options.allowedUndefined(target->name()) )
 		return BIND_SPECIAL_DYLIB_FLAT_LOOKUP;
 
-	throw "can't find ordinal for imported symbol";
+	throwf("can't find ordinal for imported symbol '%s'", target->name());
 }
 
 
@@ -4960,23 +5610,13 @@ uint64_t OutputFile::lookBackAddend(ld::Fixup::iterator fit)
 }
 
 
-void OutputFile::generateLinkEditInfo(ld::Internal& state)
+void OutputFile::buildLinkEditOpcodes(ld::Internal& state)
 {
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit = state.sections.begin(); sit != state.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
-		// record end of last __TEXT section encrypted iPhoneOS apps.
-		if ( _options.makeEncryptable() && (strcmp(sect->segmentName(), "__TEXT") == 0) && (strcmp(sect->sectionName(), "__oslogstring") != 0) ) {
-			_encryptedTEXTendOffset = pageAlign(sect->fileOffset + sect->size);
-		}
-		bool objc1ClassRefSection = ( (sect->type() == ld::Section::typeCStringPointer) 
-									&& (strcmp(sect->sectionName(), "__cls_refs") == 0)
-									&& (strcmp(sect->segmentName(), "__OBJC") == 0) );
-		for (std::vector<const ld::Atom*>::iterator ait = sect->atoms.begin(); ait != sect->atoms.end(); ++ait) {
-			const ld::Atom*		atom = *ait;
-			
+	for (ld::Internal::FinalSection* sect : state.sections) {
+		for (const ld::Atom* atom : sect->atoms) {
 			// Record regular atoms that override a dylib's weak definitions 
 			if ( (atom->scope() == ld::Atom::scopeGlobal) && atom->overridesDylibsWeakDef() ) {
-				if ( _options.makeCompressedDyldInfo() ) {
+				if ( _options.makeCompressedDyldInfo() && !state.cantUseChainedFixups ) {
 					uint8_t wtype = BIND_TYPE_OVERRIDE_OF_WEAKDEF_IN_DYLIB;
 					bool nonWeakDef = (atom->combine() == ld::Atom::combineNever);
 					// Don't push weak binding info for threaded bind.
@@ -5056,14 +5696,6 @@ void OutputFile::generateLinkEditInfo(ld::Internal& state)
 						}
 						assert(minusTarget != NULL);
 						break;
-					case ld::Fixup::kindDataInCodeStartData:
-					case ld::Fixup::kindDataInCodeStartJT8:
-					case ld::Fixup::kindDataInCodeStartJT16:
-					case ld::Fixup::kindDataInCodeStartJT32:
-					case ld::Fixup::kindDataInCodeStartJTA32:
-					case ld::Fixup::kindDataInCodeEnd:
-						hasDataInCode = true;
-						break;
 #if SUPPORT_ARCH_arm64e
 					case ld::Fixup::kindSetAuthData:
 						fixupWithAuthData = fit;
@@ -5085,11 +5717,14 @@ void OutputFile::generateLinkEditInfo(ld::Internal& state)
 													target, minusTarget, targetAddend, minusTargetAddend);
 						}
 						else {
-							if ( _options.makeChainedFixups() ) {
+							if ( targetNeedsNoFixup(target) )
+								continue;
+
+							if ( _hasChainedFixups ) {
 								addChainedFixupLocation(state, sect, atom, fixupWithTarget, fixupWithMinusTarget, fixupWithStore,
 														target, minusTarget, targetAddend, minusTargetAddend);
 							}
-							else if ( _options.makeCompressedDyldInfo() ) {
+							else if ( _options.makeCompressedDyldInfo() || state.cantUseChainedFixups ) {
 #if SUPPORT_ARCH_arm64e
 								if ( _options.sharedRegionEligible() && (fixupWithAuthData != NULL) ) {
 									switch ( fixupWithAuthData->u.authData.key ) {
@@ -5109,21 +5744,42 @@ void OutputFile::generateLinkEditInfo(ld::Internal& state)
 								this->addThreadedRebaseInfo(state, sect, atom, fixupWithTarget, fixupWithMinusTarget, fixupWithStore,
 															target, minusTarget, targetAddend, minusTargetAddend);
 							}
-							else { 
+							else if ( !_options.makeRebaseSection() ) {
 								this->addClassicRelocs(state, sect, atom, fixupWithTarget, fixupWithMinusTarget, fixupWithStore,
 													target, minusTarget, targetAddend, minusTargetAddend);
 							}
 						}
 					}
-					else if ( objc1ClassRefSection && (target != NULL) && (fixupWithStore == NULL) ) {
-						// check for class refs to lazy loaded dylibs
-						const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(target->file());
-						if ( (dylib != NULL) && dylib->willBeLazyLoadedDylib() )
-							throwf("illegal class reference to %s in lazy loaded dylib %s", target->name(), dylib->path());
-					}
 				}
 			}
 		}
+	}
+	if ( _hasUnalignedFixup && (_options.unalignedPointerTreatment() == Options::kUnalignedPointerError) ) {
+		throw "unaligned pointer(s)";
+	}
+
+
+	// add relocations to .o files
+	if ( _options.outputKind() == Options::kObjectFile ) {
+		assert(_sectionsRelocationsAtom != NULL);
+		_sectionsRelocationsAtom->encode();
+	}
+	else if ( _hasDyldInfo ) {
+		// build dylb rebasing info
+		assert(_rebasingInfoAtom != NULL);
+		_rebasingInfoAtom->encode();
+
+		// build dyld binding info
+		assert(_bindingInfoAtom != NULL);
+		_bindingInfoAtom->encode();
+
+		// build dyld lazy binding info
+		assert(_lazyBindingInfoAtom != NULL);
+		_lazyBindingInfoAtom->encode();
+
+		// build dyld weak binding info
+		assert(_weakBindingInfoAtom != NULL);
+		_weakBindingInfoAtom->encode();
 	}
 }
 
@@ -5142,24 +5798,78 @@ bool OutputFile::isFixupForChain(ld::Fixup::iterator fit)
 uint16_t OutputFile::chainedPointerFormat() const
 {
 #if SUPPORT_ARCH_arm64e
-	if ( _options.architecture() == CPU_TYPE_ARM64 && _options.subArchitecture() == CPU_SUBTYPE_ARM64E )
-		return DYLD_CHAINED_PTR_ARM64E;
+	if ( _options.architecture() == CPU_TYPE_ARM64 && _options.subArchitecture() == CPU_SUBTYPE_ARM64E ) {
+		if ( _options.isKernel() || (_options.outputKind() == Options::kKextBundle) )
+			return DYLD_CHAINED_PTR_ARM64E_KERNEL;
+		else if ( _options.dyldLoadsOutput() ) {
+			if ( _options.makeChainedFixups() ) {
+				if ( _importedSymbolsCount > 0xFFFFFF )
+					throwf("too many symbols (%lu) max %d", _importedSymbolsCount, 0xFFFFFF);
+				// Only use 24-bit binds if needed
+				if ( _importedSymbolsCount > 0xFFFF || _options.platforms().minOS(ld::version2021Fall) ) {
+					return DYLD_CHAINED_PTR_ARM64E_USERLAND24;
+				}
+				else {
+					return DYLD_CHAINED_PTR_ARM64E;
+				}
+			}
+			else
+				return DYLD_CHAINED_PTR_ARM64E;
+		}
+		else {
+			return DYLD_CHAINED_PTR_ARM64E_KERNEL; // preload or static arm64 use 4-byte stride with vmoffset in __chain_starts
+		}
+	}
 #endif
-	if ( _options.architecture() & CPU_ARCH_ABI64)
-	 	return DYLD_CHAINED_PTR_64;
-	else if ( _options.dyldLoadsOutput() )
+	if ( _options.architecture() & CPU_ARCH_ABI64) {
+		if ( _options.isKernel() || (_options.outputKind() == Options::kKextBundle) )
+			return DYLD_CHAINED_PTR_64_OFFSET;
+		else if ( _options.dyldLoadsOutput() ) {
+			if ( _importedSymbolsCount > 0xFFFFFF )
+				throwf("too many symbols (%lu) max %d", _importedSymbolsCount, 0xFFFFFF);
+			if ( _options.makeChainedFixups() ) {
+				if ( _options.platforms().minOS(ld::version2021Fall) ) {
+					return DYLD_CHAINED_PTR_64_OFFSET;
+				}
+				else {
+					return DYLD_CHAINED_PTR_64;
+				}
+			}
+			else
+				return DYLD_CHAINED_PTR_64;
+		}
+		else {
+			return DYLD_CHAINED_PTR_64_OFFSET;
+		}
+	}
+	else if ( _options.dyldLoadsOutput() ) {
+		if ( _importedSymbolsCount > 0xFFFFF )
+			throwf("too many symbols (%lu) max %d", _importedSymbolsCount, 0xFFFFF);
 	 	return DYLD_CHAINED_PTR_32;
+	}
 	else
 		return DYLD_CHAINED_PTR_32_FIRMWARE;
 }
 
 void OutputFile::buildChainedFixupInfo(ld::Internal& state)
 {
-	if ( !_options.makeChainedFixups() )
-		return;
+	// Pointers on a page boundary are problematic for pagein linking,
+	// so diagnose them only when the output is loaded by dyld.
+	const bool diagnosePointersOnPageBoundary = _options.dyldLoadsOutput();
+
+	// count imported symbols
+	_importedSymbolsCount = 0;
+	for (ld::Internal::FinalSection* sect : state.sections) {
+		if ( sect->type() == ld::Section::typeImportProxies )
+			_importedSymbolsCount = sect->atoms.size();
+	}
 
 	// build table of segments, fixup locations, and symbol targets
-	const uint32_t						pageSize     = _options.segmentAlignment();
+	uint32_t							pageSize     = _options.segmentAlignment();
+	// The kernel and kexts need to support unaligned fixups, so just always force 4k alignment on them
+	// x86_64 binaries are 16KB segments to make rosetta easier, but still use 4KB pages when run natively
+	if ( _options.isKernel() || (_options.outputKind() == Options::kKextBundle) || (_options.architecture() == CPU_TYPE_X86_64) )
+		pageSize = 0x1000;
 	const char* 						curSegName   = "";
 	const ld::Internal::FinalSection* 	firstSegSect = nullptr;
 	const ld::Internal::FinalSection* 	lastSect     = nullptr;
@@ -5181,19 +5891,26 @@ void OutputFile::buildChainedFixupInfo(ld::Internal& state)
 			_chainedFixupSegments.push_back(seg);
 		}
 		for (const ld::Atom* atom : sect->atoms) {
+			// Record regular atoms that override a dylib's weak definitions
+			if ( (atom->scope() == ld::Atom::scopeGlobal) && atom->overridesDylibsWeakDef() ) {
+				this->overridesWeakExternalSymbols = true;
+				if ( _options.warnWeakExports()	)
+					warning("overrides weak external symbol: %s", atom->name());
+			}
+
 			const ld::Atom* target;
 			const ld::Atom* fromTarget;
 			bool hadSubtract;
 			uint64_t accumulator;
 			bool isBind = false;
-			bool isAuthBind = false;
+			bool isAuthPtr = false;
 			for (ld::Fixup::iterator fit = atom->fixupsBegin(), end=atom->fixupsEnd(); fit != end; ++fit) {
 				if ( fit->firstInCluster() ) {
 					accumulator = 0;
 					target = NULL;
 					hadSubtract = false;
 					isBind = false;
-					isAuthBind = false;
+					isAuthPtr = false;
 				}
 				if ( this->setsTarget(*fit) ) {
 					switch ( fit->binding ) {
@@ -5201,6 +5918,8 @@ void OutputFile::buildChainedFixupInfo(ld::Internal& state)
 						case ld::Fixup::bindingByNameUnbound:
 							break;
 						case ld::Fixup::bindingByContentBound:
+							target = fit->u.target;
+							break;
 						case ld::Fixup::bindingDirectlyBound:
 							target = fit->u.target;
 							break;
@@ -5255,23 +5974,16 @@ void OutputFile::buildChainedFixupInfo(ld::Internal& state)
 							// ld -r mode.  We want to write out the original relocation again
 							break;
 						}
-						if (_options.outputKind() == Options::kKextBundle ) {
-							// kexts dont' handle auth pointers, write unauth pointer
-							break;
-						}
 						isBind = true;
-						isAuthBind = true;
 						break;
 					case ld::Fixup::kindStoreTargetAddressLittleEndianAuth64:
-						if (_options.outputKind() == Options::kKextBundle ) {
-							// kexts dont' handle auth pointers, write unauth pointer
-							break;
-						}
 						accumulator = addressOf(state, fit, &target);
 						if ( fit->contentAddendOnly )
 							accumulator = 0;
 						isBind = true;
-						isAuthBind = true;
+						break;
+					case ld::Fixup::kindSetAuthData:
+						isAuthPtr = true;
 						break;
 #endif
 					default:
@@ -5282,39 +5994,97 @@ void OutputFile::buildChainedFixupInfo(ld::Internal& state)
 					if ( (target != NULL) && !hadSubtract ) {
 						uint64_t fixUpAddr = atom->finalAddress() + fit->offsetInAtom;
 						//fprintf(stderr, "fixUpAddr=0x%0llX\n",fixUpAddr);
+
+						// Diagnose unaligned pointers
+						switch (_chainedFixupSegments.back().pointerFormat) {
+							case DYLD_CHAINED_PTR_ARM64E:
+							case DYLD_CHAINED_PTR_ARM64E_USERLAND:
+							case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+								if ( fixUpAddr % 8 ) {
+									warning("pointer not aligned at address 0x%llX ('%s' + %u from %s)",
+											fixUpAddr, _options.demangleSymbol(atom->name()), fit->offsetInAtom, atom->safeFilePath());
+									_hasUnalignedFixup = true;
+								}
+								break;
+							case DYLD_CHAINED_PTR_ARM64E_KERNEL:
+							case DYLD_CHAINED_PTR_64:
+							case DYLD_CHAINED_PTR_64_OFFSET:
+							case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
+							case DYLD_CHAINED_PTR_32:
+							case DYLD_CHAINED_PTR_32_FIRMWARE:
+								if ( fixUpAddr % 4 ) {
+									warning("pointer not aligned at address 0x%llX ('%s' + %u from %s)",
+										   fixUpAddr, _options.demangleSymbol(atom->name()), fit->offsetInAtom, atom->safeFilePath());
+									_hasUnalignedFixup = true;
+								}
+								break;
+							default:
+								assert(0 && "unknown pointer format");
+						}
+
+						// rdar://94340387 pointers at page boundaries can't be properly
+						// fixed up by the kernel when using pagein linking
+						if ( diagnosePointersOnPageBoundary ) {
+							uint64_t pageEnd = (fixUpAddr & ~((uint64_t)pageSize - 1)) + pageSize;
+							switch (_chainedFixupSegments.back().pointerFormat) {
+								case DYLD_CHAINED_PTR_ARM64E:
+								case DYLD_CHAINED_PTR_ARM64E_USERLAND:
+								case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+								case DYLD_CHAINED_PTR_ARM64E_KERNEL:
+								case DYLD_CHAINED_PTR_64:
+								case DYLD_CHAINED_PTR_64_OFFSET:
+								case DYLD_CHAINED_PTR_ARM64E_FIRMWARE:
+									if ( (fixUpAddr + 8) > pageEnd ) {
+										warning("pointer not aligned at page boundary address 0x%llX ('%s' + %u from %s)",
+												fixUpAddr, _options.demangleSymbol(atom->name()), fit->offsetInAtom, atom->safeFilePath());
+										_hasUnalignedFixup = true;
+									}
+									break;
+								case DYLD_CHAINED_PTR_32:
+								case DYLD_CHAINED_PTR_32_FIRMWARE:
+									if ( (fixUpAddr + 4) > pageEnd ) {
+										warning("pointer not aligned at page boundary address 0x%llX ('%s' + %u from %s)",
+											   fixUpAddr, _options.demangleSymbol(atom->name()), fit->offsetInAtom, atom->safeFilePath());
+										_hasUnalignedFixup = true;
+									}
+									break;
+								default:
+									assert(0 && "unknown pointer format");
+							}
+						}
+
+						if ( targetNeedsNoFixup(target) )
+							continue;
+
 						unsigned pageIndex = (fixUpAddr - _chainedFixupSegments.back().startAddr)/pageSize;
 						while ( pageIndex >= _chainedFixupSegments.back().pages.size() ) {
 							ChainedFixupPageInfo emptyPage;
 							_chainedFixupSegments.back().pages.push_back(emptyPage);
 						}
 						uint16_t pageOffset = fixUpAddr - (_chainedFixupSegments.back().startAddr + pageIndex*pageSize);
-						_chainedFixupSegments.back().pages[pageIndex].fixupOffsets.push_back(pageOffset);
-						// build map for binds
-						const ld::Atom* bindTarget = importAliasBase(target);
-						if ( needsBind(bindTarget, &accumulator, nullptr, nullptr, nullptr, isAuthBind) )
-							_chainedFixupBinds.ensureTarget(bindTarget, accumulator);
+						bool isRebase = !needsBind(target, isAuthPtr, &accumulator);
+						if ( !isRebase || _options.outputSlidable() )
+							_chainedFixupSegments.back().pages[pageIndex].fixupOffsets.push_back(pageOffset);
+						if ( !isRebase )
+							_chainedFixupBinds.ensureTarget(target, isAuthPtr, accumulator);
 					}
 				}
 			}
 		}
 		lastSect = sect;
 	}
+	if ( _hasUnalignedFixup )
+		throw "unaligned pointer(s)";
+
 	// sort all fixups on each page, so chain can be built
 	for (ChainedFixupSegInfo& segInfo : _chainedFixupSegments) {
 		for (ChainedFixupPageInfo& pageInfo : segInfo.pages) {
 			std::sort(pageInfo.fixupOffsets.begin(), pageInfo.fixupOffsets.end());
 		}
 	}
-	// remember largest legal rebase target
-	uint64_t baseAddress = 0;
-	uint64_t maxRebaseAddress = 0;
-	for (OutputFile::ChainedFixupSegInfo& segInfo : _chainedFixupSegments) {
-		if ( strcmp(segInfo.name, "__TEXT") == 0 )
-			baseAddress = segInfo.startAddr;
-		else if ( strcmp(segInfo.name, "__LINKEDIT") == 0 )
-			maxRebaseAddress = (segInfo.startAddr - baseAddress + 0x00100000-1) & -0x00100000; // align to 1MB
-	}
-	_chainedFixupBinds.setMaxRebase(maxRebaseAddress);
+
+    if ( _hasChainedFixups && (_chainedInfoAtom != nullptr) )
+        _chainedInfoAtom->encode();
 }
 
 void OutputFile::noteTextReloc(const ld::Atom* atom, const ld::Atom* target) 
@@ -5333,6 +6103,9 @@ void OutputFile::noteTextReloc(const ld::Atom* atom, const ld::Atom* target)
 #if SUPPORT_ARCH_arm64
             case CPU_TYPE_ARM64:
 #endif
+#if SUPPORT_ARCH_arm64_32
+            case CPU_TYPE_ARM64_32:
+#endif
 #if SUPPORT_ARCH_arm64
 			{
 				const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
@@ -5349,13 +6122,13 @@ void OutputFile::noteTextReloc(const ld::Atom* atom, const ld::Atom* target)
 		this->pieDisabled = true;
 	}
 	else if ( (target->scope() == ld::Atom::scopeGlobal) && (target->combine() == ld::Atom::combineByName) ) {
-		throwf("illegal text-relocoation (direct reference) to (global,weak) %s in %s from %s in %s", target->name(), target->safeFilePath(), atom->name(), atom->safeFilePath());
+		throwf("illegal text-relocation (direct reference) to (global,weak) %s in %s from %s in %s", target->name(), target->safeFilePath(), atom->name(), atom->safeFilePath());
 	}
 	else {
 		if ( (target->file() != NULL) && (atom->file() != NULL) )
 			throwf("illegal text-relocation to '%s' in %s from '%s' in %s", target->name(), target->safeFilePath(), atom->name(), atom->safeFilePath());
         else
-            throwf("illegal text reloc in '%s' to '%s'", atom->name(), target->name());
+            throwf("illegal text reloc in '%s' (from %s) to '%s'", atom->name(), atom->safeFilePath(), target->name());
 	}
 }
 
@@ -5499,8 +6272,6 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 		// everything except lazy pointers
 		switch ( target->definition() ) {
 			case ld::Atom::definitionProxy:
-				if ( (dylib != NULL) && dylib->willBeLazyLoadedDylib() )
-					throwf("illegal data reference to %s in lazy loaded dylib %s", target->name(), dylib->path());
 				if ( target->contentType() == ld::Atom::typeTLV ) {
 					if ( sect->type() != ld::Section::typeTLVPointers )
 						throwf("illegal data reference in %s to thread local variable %s in dylib %s", 
@@ -5553,7 +6324,18 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 	}
 	
 	// <rdar://problem/13828711> if target is an import alias, use base of alias
-	target = importAliasBase(target);
+	if ( target->isAlias() && (target->definition() == ld::Atom::definitionProxy) ) {
+		for (ld::Fixup::iterator fit = target->fixupsBegin(), end=target->fixupsEnd(); fit != end; ++fit) {
+			if ( fit->firstInCluster() ) {
+				if ( fit->kind == ld::Fixup::kindNoneFollowOn ) {
+					if ( fit->binding == ld::Fixup::bindingDirectlyBound ) {
+						//fprintf(stderr, "switching import of %s to import of %s\n", target->name(),  fit->u.target->name());
+						target = fit->u.target;
+					}
+				}
+			}
+		}
+	}
 
 	// Find the ordinal for the bind target
 	int compressedOrdinal = 0;
@@ -5579,9 +6361,11 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 		if ( _options.sharedRegionEligible() ) {
 			// <rdar://problem/13287063> when range checking, ignore high byte of arm64 addends
 			uint64_t checkAddend = addend;
-			if ( (_options.architecture() == CPU_TYPE_ARM64)
-			   )
-				checkAddend &= 0x0FFFFFFFFFFFFFFFULL;
+			// don't warn about swift String optimization where high bit is set and pointer is to c-string - 0x20
+			if ( (checkAddend & 0xFFFFFFFF) == 0xFFFFFFE0 )
+				checkAddend += 32;
+			// top-byte-ignore
+			checkAddend &= 0x0FFFFFFFFFFFFFFFULL;
 			if ( checkAddend != 0 ) {
 				// make sure the addend does not cause the pointer to point outside the target's segment
 				// if it does, update_dyld_shared_cache will not be able to put this dylib into the shared cache
@@ -5590,7 +6374,7 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 					ld::Internal::FinalSection* sct = *sit;
 					uint64_t sctEnd = (sct->address+sct->size);
 					if ( (sct->address <= targetAddress) && (targetAddress < sctEnd) ) {
-						if ( (targetAddress+checkAddend) > sctEnd ) {
+						if ( (targetAddress+addend) > sctEnd ) {
 							warning("data symbol %s from %s has pointer to %s + 0x%08llX. "  
 									"That large of an addend may disable %s from being put in the dyld shared cache.", 
 									atom->name(), atom->safeFilePath(), target->name(), addend, _options.installPath() );
@@ -5600,23 +6384,17 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 			}
 		}
 		if ( ((address & (pointerSize-1)) != 0) && (rebaseType == REBASE_TYPE_POINTER) ) {
-			switch ( _options.unalignedPointerTreatment() ) {
-				case Options::kUnalignedPointerError:
-					throwf("pointer not aligned at address 0x%llX (%s + %lld from %s)",
-							address, atom->name(), (address - atom->finalAddress()), atom->safeFilePath());
-					break;
-				case Options::kUnalignedPointerWarning:
-					warning("pointer not aligned at address 0x%llX (%s + %lld from %s)",
-							address, atom->name(), (address - atom->finalAddress()), atom->safeFilePath());
-					break;
-				case Options::kUnalignedPointerIgnore:
-					// do nothing
-					break;
+			if ( _options.unalignedPointerTreatment() != Options::kUnalignedPointerIgnore ) {
+				warning("pointer not aligned at address 0x%llX (%s + %lld from %s)",
+						address, atom->name(), (address - atom->finalAddress()), atom->safeFilePath());
 			}
 			_hasUnalignedFixup = true;
 		}
 		_rebaseInfo.push_back(RebaseInfo(rebaseType, address));
 	}
+
+	if ( (needsBinding || needsWeakBinding) && _options.sharedRegionEligible() && (addend > 31) )
+		warning("addend too large. '%s' contains a pointer to %s+%llu. Dylibs in dyld shared cache can have max addend of 31", atom->name(), target->name(), addend);
 
 	if ( needsBinding ) {
 		if ( inReadOnlySeg ) {
@@ -5624,18 +6402,9 @@ void OutputFile::addDyldInfo(ld::Internal& state,  ld::Internal::FinalSection* s
 			sect->hasExternalRelocs = true; // so dyld knows to change permissions on __TEXT segment
 		}
 		if ( ((address & (pointerSize-1)) != 0) && (type == BIND_TYPE_POINTER) ) {
-			switch ( _options.unalignedPointerTreatment() ) {
-				case Options::kUnalignedPointerError:
-					throwf("pointer not aligned at address 0x%llX (%s + %lld from %s)",
-							address, atom->name(), (address - atom->finalAddress()), atom->safeFilePath());
-					break;
-				case Options::kUnalignedPointerWarning:
-					warning("pointer not aligned at address 0x%llX (%s + %lld from %s)",
-							address, atom->name(), (address - atom->finalAddress()), atom->safeFilePath());
-					break;
-				case Options::kUnalignedPointerIgnore:
-					// do nothing
-					break;
+			if ( _options.unalignedPointerTreatment() != Options::kUnalignedPointerIgnore ) {
+				warning("pointer not aligned at address 0x%llX (%s + %lld from %s)",
+						address, atom->name(), (address - atom->finalAddress()), atom->safeFilePath());
 			}
 			_hasUnalignedFixup = true;
 		}
@@ -5678,9 +6447,8 @@ void OutputFile::addChainedFixupLocation(ld::Internal& state, ld::Internal::Fina
 					// ok to ignore pc-rel references within a weak function to itself
 					return;
 				}
-				// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
-				// (bl, pic-base differences), so this would warn for virtually every C++ program.
-				if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+				// <rdar://problem/57627678> static executables should not get warning about direct access to weak defs
+				if ( !_options.dyldOrKernelLoadsOutput() )
 					return;
 				// Have direct reference to weak-global.  This should be an indrect reference
 				const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
@@ -5697,10 +6465,13 @@ void OutputFile::addChainedFixupLocation(ld::Internal& state, ld::Internal::Fina
 		// with pointer diffs, both need to be in same linkage unit
 		assert(minusTarget->definition() != ld::Atom::definitionProxy);
 		assert(target != NULL);
-		assert(target->definition() != ld::Atom::definitionProxy);
 		if ( target == minusTarget ) {
 			// This is a compile time constant and could have been optimized away by compiler
 			return;
+		}
+		if ( target->definition() == ld::Atom::definitionProxy ) {
+			if ( strcmp(sect->segmentName(), "__TEXT") == 0 )
+				noteTextReloc(atom, target);
 		}
 
 		// check if target of pointer-diff is global and weak
@@ -5711,9 +6482,8 @@ void OutputFile::addChainedFixupLocation(ld::Internal& state, ld::Internal::Fina
 				// ok for __eh_frame and __uwind_info to use pointer diffs to global weak symbols
 				return;
 			}
-			// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
-			// (bl, pic-base differences), so this would warn for virtually every C++ program.
-			if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+			// <rdar://problem/57627678> static executables should not get warning about direct access to weak defs
+			if ( !_options.dyldOrKernelLoadsOutput() )
 				return;
 			// Have direct reference to weak-global.  This should be an indrect reference
 			const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
@@ -5753,9 +6523,8 @@ void OutputFile::addThreadedRebaseInfo(ld::Internal& state,  ld::Internal::Final
 					// ok to ignore pc-rel references within a weak function to itself
 					return;
 				}
-				// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
-				// (bl, pic-base differences), so this would warn for virtually every C++ program.
-				if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+				// <rdar://problem/57627678> static executables should not get warning about direct access to weak defs
+				if ( !_options.dyldOrKernelLoadsOutput() )
 					return;
 				// Have direct reference to weak-global.  This should be an indrect reference
 				const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
@@ -5786,9 +6555,8 @@ void OutputFile::addThreadedRebaseInfo(ld::Internal& state,  ld::Internal::Final
 				// ok for __eh_frame and __uwind_info to use pointer diffs to global weak symbols
 				return;
 			}
-			// cctools-port: GCC for PowerPC Darwin references coalesced (weak) symbols directly
-			// (bl, pic-base differences), so this would warn for virtually every C++ program.
-			if ( (_options.architecture() == CPU_TYPE_POWERPC) || (_options.architecture() == CPU_TYPE_POWERPC64) )
+			// <rdar://problem/57627678> static executables should not get warning about direct access to weak defs
+			if ( !_options.dyldOrKernelLoadsOutput() )
 				return;
 			// Have direct reference to weak-global.  This should be an indrect reference
 			const char* demangledName = strdup(_options.demangleSymbol(atom->name()));
@@ -5859,6 +6627,7 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 				if ( _options.positionIndependentExecutable() )
 					break;
 				// else fall into default case
+				[[clang::fallthrough]];
 			default:
 				assert(target != NULL);
 				assert(fixupWithTarget != NULL);
@@ -5904,8 +6673,9 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 	if ( target == NULL )
 		return; 
 
-	assert(_localRelocsAtom != NULL);
-	uint64_t relocAddress =  atom->finalAddress() + fixupWithTarget->offsetInAtom - _localRelocsAtom->relocBaseAddress(state);
+	uint64_t relocAddress = atom->finalAddress() + fixupWithTarget->offsetInAtom;
+	if ( _localRelocsAtom != nullptr)
+		relocAddress -= _localRelocsAtom->relocBaseAddress(state);
 
 	bool inReadOnlySeg = ( strcmp(sect->segmentName(), "__TEXT") == 0 );
 	bool needsLocalReloc = false;
@@ -5972,9 +6742,6 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 			if ( needsExternReloc ) {
 				if ( inReadOnlySeg )
 					noteTextReloc(atom, target);
-				const ld::dylib::File* dylib = dynamic_cast<const ld::dylib::File*>(target->file());
-				if ( (dylib != NULL) && dylib->willBeLazyLoadedDylib() )
-					throwf("illegal data reference to %s in lazy loaded dylib %s", target->name(), dylib->path());
 				_externalRelocsAtom->addExternalPointerReloc(relocAddress, target);
 				sect->hasExternalRelocs = true;
 				fixupWithTarget->contentAddendOnly = true;
@@ -5983,10 +6750,45 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 				assert(target != NULL);
 				if ( inReadOnlySeg )
 					noteTextReloc(atom, target);
-				_localRelocsAtom->addPointerReloc(relocAddress, target->machoSection());
+				// The x86_64 kernel will continue to use classic relocs in the kernel linker, not chained fixups
+				// so we don't need to diagnose unaligned fixups there
+				if ( _options.isKernel() && (relocAddress % 4) && (_options.architecture() != CPU_TYPE_X86_64) ) {
+					throwf("pointer not aligned at address 0x%llX (%s -> %s)",
+							relocAddress, atom->name(), target ? target->name() : "");
+				}
+				uint32_t relocLength = 0;
+				switch ( fixupWithStore->kind ) {
+					case ld::Fixup::kindStoreLittleEndian32:
+					case ld::Fixup::kindStoreBigEndian32:
+					case ld::Fixup::kindStoreTargetAddressLittleEndian32:
+					case ld::Fixup::kindStoreTargetAddressBigEndian32:
+						relocLength = 4;
+						break;
+					case ld::Fixup::kindStoreLittleEndian64:
+					case ld::Fixup::kindStoreBigEndian64:
+					case ld::Fixup::kindStoreTargetAddressLittleEndian64:
+			#if SUPPORT_ARCH_arm64e
+					case ld::Fixup::kindStoreTargetAddressLittleEndianAuth64:
+			#endif
+					case ld::Fixup::kindStoreTargetAddressBigEndian64:
+						relocLength = 8;
+						break;
+
+					default:
+						throwf("Unhandled kind");
+				}
+				if ( !_options.makeRebaseSection() ) {
+					// If we are the kernel, the emit the correct length of relocation
+					// but for everyone else just emit the pointer size for bincomat.
+					// The kernel is special as it has i386 code in an x86_64 binary
+					if ( !_options.isKernel() )
+						relocLength = _localRelocsAtom->pointerSize();
+					_localRelocsAtom->addPointerReloc(relocAddress, target->machoSection(), relocLength);
+				}
 				sect->hasLocalRelocs = true;
 			}
 			break;
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case ld::Fixup::kindStorePPCAbsLow14:
 		case ld::Fixup::kindStorePPCAbsLow16:
 		case ld::Fixup::kindStorePPCAbsHigh16AddLow:
@@ -6006,6 +6808,7 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 				}
 			}
 			break;
+#endif // SUPPORT_ARCH_ppc
 		case ld::Fixup::kindStoreTargetAddressX86BranchPCRel32:
 #if SUPPORT_ARCH_arm64
 		case ld::Fixup::kindStoreTargetAddressARM64Branch26:
@@ -6042,7 +6845,7 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 					fixupWithTarget->contentAddendOnly = true;
 				}
 				else {
-					_localRelocsAtom->addPointerReloc(relocAddress, target->machoSection());
+					_localRelocsAtom->addPointerReloc(relocAddress, target->machoSection(), _localRelocsAtom->pointerSize());
 					sect->hasLocalRelocs = true;
 				}
 			}
@@ -6061,6 +6864,10 @@ bool OutputFile::useExternalSectionReloc(const ld::Atom* atom, const ld::Atom* t
 {
 	if ( (_options.architecture() == CPU_TYPE_X86_64)
 	  || (_options.architecture() == CPU_TYPE_ARM64)
+#if SUPPORT_ARCH_arm64_32
+	  || (_options.architecture() == CPU_TYPE_ARM64_32)
+#endif
+	  || (_options.architecture() == CPU_TYPE_RISCV32)
        ) {
 		// x86_64 and ARM64 use external relocations for everthing that has a symbol
 		return ( target->symbolTableInclusion() != ld::Atom::symbolTableNotIn );
@@ -6114,6 +6921,18 @@ bool OutputFile::useSectionRelocAddend(ld::Fixup* fixupWithTarget)
 		}
 	}
 #endif
+#if SUPPORT_ARCH_arm64_32
+	if ( _options.architecture() == CPU_TYPE_ARM64_32 ) {
+		switch ( fixupWithTarget->kind ) {
+			case ld::Fixup::kindStoreARM64Branch26:
+			case ld::Fixup::kindStoreARM64Page21:
+			case ld::Fixup::kindStoreARM64PageOff12:
+				return true;
+			default:
+				return false;
+		}
+	}
+#endif
 	return false;
 }
 
@@ -6152,6 +6971,10 @@ void OutputFile::addSectionRelocs(ld::Internal& state, ld::Internal::FinalSectio
 	// in x86_64 and arm64 .o files an external reloc means the content contains just the addend
 	if ( (_options.architecture() == CPU_TYPE_X86_64)
 	  || (_options.architecture() == CPU_TYPE_ARM64)
+#if SUPPORT_ARCH_arm64_32
+	  || (_options.architecture() == CPU_TYPE_ARM64_32)
+#endif
+	  || (_options.architecture() == CPU_TYPE_RISCV32)
 	   ) {
 		if ( targetUsesExternalReloc ) {
 			fixupWithTarget->contentAddendOnly = true;
@@ -6199,14 +7022,21 @@ void OutputFile::addSectionRelocs(ld::Internal& state, ld::Internal::FinalSectio
 
 void OutputFile::makeSplitSegInfo(ld::Internal& state)
 {
-	if ( !_options.sharedRegionEligible() )
+	if ( !_options.sharedRegionEligible() && _options.emitSharedRegionMarker() ) {
+		// We'll emit a marker in the encode() methods.
 		return;
-		
+	}
+
+	if ( _options.sharedRegionEncodingV2() ) {
+		this->makeSplitSegInfoV2(state);
+		return;
+	}
+
 	for (std::vector<ld::Internal::FinalSection*>::iterator sit = state.sections.begin(); sit != state.sections.end(); ++sit) {
 		ld::Internal::FinalSection* sect = *sit;
 		if ( sect->isSectionHidden() )
 			continue;
-		if ( (_options.outputKind() == Options::kDynamicLibrary) && (strcmp(sect->sectionName(), "__interpose") == 0) && (strncmp(sect->segmentName(),"__DATA",6) == 0) )
+		if ( (_options.outputKind() == Options::kDynamicLibrary) && (sect->type() == ld::Section::typeInterposing) )
 			warning("__interpose sections cannot be used in dylibs put in the dyld cache");
 		if ( strcmp(sect->segmentName(), "__TEXT") != 0 )
 			continue;
@@ -6247,6 +7077,7 @@ void OutputFile::makeSplitSegInfo(ld::Internal& state)
 						if ( ! hadSubtract )
 							break;
 						// fall through
+						[[clang::fallthrough]];
 					case ld::Fixup::kindStoreX86PCRel32:
 					case ld::Fixup::kindStoreX86PCRel32_1:
 					case ld::Fixup::kindStoreX86PCRel32_2:
@@ -6256,8 +7087,11 @@ void OutputFile::makeSplitSegInfo(ld::Internal& state)
 					case ld::Fixup::kindStoreX86PCRel32GOT:
 					case ld::Fixup::kindStoreX86PCRel32TLVLoad:
 					case ld::Fixup::kindStoreX86PCRel32TLVLoadNowLEA:
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 					case ld::Fixup::kindStorePPCPicHigh16AddLow:
+#endif // SUPPORT_ARCH_ppc
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32:
+					case ld::Fixup::kindStoreTargetAddressX86BranchPCRel32:
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoad:
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoadNowLEA:
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32TLVLoad:
@@ -6316,12 +7150,18 @@ void OutputFile::makeSplitSegInfoV2(ld::Internal& state)
 	static const bool log = false;
 	if ( !_options.sharedRegionEligible() )
 		return;
-	
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit = state.sections.begin(); sit != state.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
+
+	std::map<const ld::Atom*, ld::Internal::FinalSection*> atomToSection;
+	for (ld::Internal::FinalSection* sect : state.sections) {
+		for (const ld::Atom* atom : sect->atoms) {
+			atomToSection[atom] = sect;
+		}
+	}
+
+	for (ld::Internal::FinalSection* sect : state.sections) {
 		if ( sect->isSectionHidden() )
 			continue;
-		if ( (_options.outputKind() == Options::kDynamicLibrary) && (strcmp(sect->sectionName(), "__interpose") == 0) && (strncmp(sect->segmentName(),"__DATA",6) == 0) )
+		if ( (_options.outputKind() == Options::kDynamicLibrary) && (sect->type() == ld::Section::typeInterposing) )
 			warning("__interpose sections cannot be used in dylibs put in the dyld cache");
 		bool codeSection = (sect->type() == ld::Section::typeCode);
 		if (log) fprintf(stderr, "sect: %s, address=0x%llX\n", sect->sectionName(), sect->address);
@@ -6354,12 +7194,31 @@ void OutputFile::makeSplitSegInfoV2(ld::Internal& state)
 					thumbTarget = targetIsThumb(state, fit);
 					if ( thumbTarget ) 
 						accumulator |= 1;
-					toOffset = accumulator - state.atomToSection[target]->address;
-					if ( target->definition() != ld::Atom::definitionProxy ) {
-						if ( target->section().type() == ld::Section::typeMachHeader )
+					ld::Internal::FinalSection* targetFinalSection = atomToSection[target];
+					toOffset = accumulator - targetFinalSection->address;
+					if ( target->definition() != ld::Atom::definitionProxy && target->definition() != ld::Atom::definitionAbsolute ) {
+						if ( target->section().type() == ld::Section::typeMachHeader ) {
 							toSectionIndex = 0;
-						else
+						} else if ( target->section().type() == ld::Section::typeLastSection || target->section().type() == ld::Section::typeLastContentSection ) {
+							// use section index of previous section
+							ld::Internal::FinalSection* lastEmittedSectionSeen = nullptr;
+							for (std::vector<ld::Internal::FinalSection*>::iterator sit2 = state.sections.begin(); sit2 != state.sections.end(); ++sit2) {
+								if ( *sit2 == targetFinalSection )
+									break;
+								if ( shouldSetMachoSectionIndex(*sit2) ) {
+									lastEmittedSectionSeen = *sit2;
+								}
+							}
+							toOffset += (targetFinalSection->address - lastEmittedSectionSeen->address);
 							toSectionIndex = target->machoSection();
+						} else if ( target->section().type() == ld::Section::typeFirstSection ) {
+							// use section index of next section
+							// Unlike typeLastSection, we don't need to adjust anything here as there won't be padding between the start atom and the first
+							// real section
+							toSectionIndex = target->machoSection();
+						} else {
+							toSectionIndex = target->machoSection();
+						}
 					}
 				}
 				switch ( fit->kind ) {
@@ -6414,6 +7273,7 @@ void OutputFile::makeSplitSegInfoV2(ld::Internal& state)
 					case ld::Fixup::kindStoreX86PCRel32TLVLoad:
 					case ld::Fixup::kindStoreX86PCRel32TLVLoadNowLEA:
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32:
+					case ld::Fixup::kindStoreTargetAddressX86BranchPCRel32:
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoad:
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32GOTLoadNowLEA:
 					case ld::Fixup::kindStoreTargetAddressX86PCRel32TLVLoad:
@@ -6435,18 +7295,19 @@ void OutputFile::makeSplitSegInfoV2(ld::Internal& state)
 					case ld::Fixup::kindStoreTargetAddressARM64GOTLeaPage21:
 					case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadPage21:
 					case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadNowLeaPage21:
-						if ( fromSectionIndex != toSectionIndex )
+						if ( (fromSectionIndex != toSectionIndex) || _options.supportPackingText() )
 							kind = DYLD_CACHE_ADJ_V2_ARM64_ADRP;
 						break;
 					case ld::Fixup::kindStoreARM64PageOff12:
 					case ld::Fixup::kindStoreARM64GOTLeaPageOff12:
 					case ld::Fixup::kindStoreARM64TLVPLoadNowLeaPageOff12:
 					case ld::Fixup::kindStoreTargetAddressARM64PageOff12:
+					case ld::Fixup::kindStoreTargetAddressARM64PageOff12ConvertAddToLoad:
 					case ld::Fixup::kindStoreTargetAddressARM64GOTLeaPageOff12:
 					case ld::Fixup::kindStoreTargetAddressARM64GOTLoadPageOff12:
 					case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadPageOff12:
 					case ld::Fixup::kindStoreTargetAddressARM64TLVPLoadNowLeaPageOff12:
-						if ( fromSectionIndex != toSectionIndex )
+						if ( (fromSectionIndex != toSectionIndex) || _options.supportPackingText() )
 							kind = DYLD_CACHE_ADJ_V2_ARM64_OFF12;
 						break;
 					case ld::Fixup::kindStoreARM64Branch26:
@@ -6482,21 +7343,42 @@ void OutputFile::makeSplitSegInfoV2(ld::Internal& state)
 						accumulator = addressAndTarget(state, fit, &target);
 						assert(target != NULL);
 						toSectionIndex = target->machoSection();
-						toOffset = accumulator - state.atomToSection[target]->address;
+						toOffset = accumulator - atomToSection[target]->address;
 						hadSubtract = true;
 						break;
 					default:
 						break;
 				}
 				if ( fit->lastInCluster() ) {
-					if ( (kind != 0) && (target != NULL) && (target->definition() != ld::Atom::definitionProxy) ) {
-						if ( !hadSubtract && addend )
-							toOffset += addend;
-						assert(toSectionIndex != 255);
-						if (log) fprintf(stderr, "from (%d.%s + 0x%llX) to (%d.%s + 0x%llX), kind=%d, atomAddr=0x%llX, sectAddr=0x%llx\n",
-										fromSectionIndex, sect->sectionName(), fromOffset, toSectionIndex, state.atomToSection[target]->sectionName(),
-										toOffset, kind, atom->finalAddress(), sect->address);
-						_splitSegV2Infos.push_back(SplitSegInfoV2Entry(fromSectionIndex, fromOffset, toSectionIndex, toOffset, kind));
+					if ( (kind != 0) && (target != NULL) && (target->definition() != ld::Atom::definitionProxy)
+							&& (target->definition() != ld::Atom::definitionAbsolute )) {
+						// Classic/chained fixups do weak binding with just a single fixups, with a weak lib ordinal
+						// There's no rebase so we don't want a split seg entry for them.
+						// Opcodes use both a rebase and a bind on top. The rebase needs a split seg entry, just in case
+						// the bind doesn't find a symbol to overlay on top.
+						bool needEntry = true;
+						if ( (_options.outputKind() == Options::kKextBundle)
+							&& (atom->section().type() == ld::Section::typeNonLazyPointer)
+							&& (target->scope() == ld::Atom::scopeGlobal)
+							&& (target->combine() == ld::Atom::combineByName) ) {
+							needEntry = false;
+						}
+						if ( needEntry ) {
+							if ( !hadSubtract && addend )
+								toOffset += addend;
+							assert(toSectionIndex != 255);
+							if (log) fprintf(stderr, "from (%d.%s + 0x%llX) to (%d.%s + 0x%llX), kind=%d, atomAddr=0x%llX, sectAddr=0x%llx\n",
+											fromSectionIndex, sect->sectionName(), fromOffset, toSectionIndex, atomToSection[target]->sectionName(),
+											toOffset, kind, atom->finalAddress(), sect->address);
+
+							if ( (fit->kind == ld::Fixup::kindStoreX86PCRel32GOT) && (addend != 0) ) {
+								// support 'cmpq $0x0,got(rip)' where the 4-byte fixup is not at the end of the instruction
+								// support "pcrel" 32-bit in __gcc_except_tab section that uses @GOTPCREL+4
+								// without this adjustment the splitsegv2 info will point to wrong target address
+								toOffset -= addend;
+							}
+							_splitSegV2Infos.push_back(SplitSegInfoV2Entry(fromSectionIndex, fromOffset, toSectionIndex, toOffset, kind));
+						}
 					}
 				}
 			}
@@ -6508,7 +7390,7 @@ void OutputFile::makeSplitSegInfoV2(ld::Internal& state)
 void OutputFile::writeMapFile(ld::Internal& state)
 {
 	if ( _options.generatedMapPath() != NULL ) {
-		FILE* mapFile = fopen(_options.generatedMapPath(), "w"); 
+		FILE* mapFile = fopen(_options.generatedMapPath(), "w");
 		if ( mapFile != NULL ) {
 			// write output path
 			fprintf(mapFile, "# Path: %s\n", _options.outputFilePath());
@@ -6542,6 +7424,27 @@ void OutputFile::writeMapFile(ld::Internal& state)
 					}
 				}
 			}
+			// for LTO build map of symbols back to original .o file
+			__block std::map<std::string, const ld::File*> ltoSymbolsMap;
+			for (const ld::relocatable::File* ltoFile : state.filesForLTO) {
+				ltoFile->forEachLtoSymbol(^(const char* symName) {
+					auto pos = ltoSymbolsMap.find(symName);
+					if ( pos == ltoSymbolsMap.end() ) {
+						ltoSymbolsMap[symName] = ltoFile;
+					}
+					else {
+						// same symbol in multiple files, map will show lto.o
+						pos->second = nullptr;
+					}
+				});
+				// add to object file table even if nothing used from it
+				if ( readerToOrdinal.count(ltoFile) == 0 ) {
+					ld::File::Ordinal readerOrdinal = ltoFile->ordinal();
+					readerToOrdinal[ltoFile] = readerOrdinal;
+					ordinalToReader[readerOrdinal] = ltoFile;
+				}
+			}
+
 			for (const ld::Atom* atom : state.deadAtoms) {
 				const ld::File* reader = atom->originalFile();
 				if ( reader == NULL )
@@ -6595,6 +7498,18 @@ void OutputFile::writeMapFile(ld::Internal& state)
 								*b++ = '\\';
 								*b++ = 'n';
 							}
+							else if ( c == '\r' ) {
+								*b++ = '\\';
+								*b++ = 'r';
+							}
+							else if ( c == '\t' ) {
+								*b++ = '\\';
+								*b++ = 't';
+							}
+							else if ( c == '\"' ) {
+								*b++ = '\\';
+								*b++ = '\"';
+							}
 							else {
 								*b++ = c;
 							}
@@ -6632,12 +7547,25 @@ void OutputFile::writeMapFile(ld::Internal& state)
 						}
 						name = buffer;
 					}
-					fprintf(mapFile, "0x%08llX\t0x%08llX\t[%3u] %s\n", atom->finalAddress(), atom->size(), 
-							readerToFileOrdinal[atom->originalFile()], name);
+					// <rdar://problem/50031245> LTO: preserve the original file reference for symbols in link map
+					unsigned fromFileOrdinal = readerToFileOrdinal[atom->originalFile()];
+					const ld::relocatable::File* objFile = dynamic_cast<const ld::relocatable::File*>(atom->originalFile());
+					if ( (objFile != nullptr) && (objFile->sourceKind() == ld::relocatable::File::kSourceLTO) ) {
+						const auto& pos = ltoSymbolsMap.find(atom->name());
+						if ( pos != ltoSymbolsMap.end() ) {
+							const ld::File* betterFile = pos->second;
+							if ( betterFile != nullptr ) {
+								const auto& pos2 = readerToFileOrdinal.find(betterFile);
+								if ( pos2 != readerToFileOrdinal.end() )
+									fromFileOrdinal = pos2->second;
+							}
+						}
+					}
+					fprintf(mapFile, "0x%08llX\t0x%08llX\t[%3u] %s\n", atom->finalAddress(), atom->size(), fromFileOrdinal, name);
 				}
 			}
-			// preload check is hack until 26613948 is fixed
-			if ( _options.deadCodeStrip() && (_options.outputKind() != Options::kPreload) ) {
+			bool emitDeadStrippedSymbols = _options.deadCodeStrip();
+			if ( emitDeadStrippedSymbols  ) {
 				fprintf(mapFile, "\n");
 				fprintf(mapFile, "# Dead Stripped Symbols:\n");
 				fprintf(mapFile, "#        \tSize    \tFile  Name\n");
@@ -6875,26 +7803,26 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 	if ( _options.debugInfoStripping() == Options::kDebugInfoNone )
 		return;
 	// make a vector of atoms that come from files compiled with dwarf debug info
-	std::vector<const ld::Atom*> atomsNeedingDebugNotes;
 	std::set<const ld::Atom*> atomsWithStabs;
 	std::set<const ld::relocatable::File*> filesSeenWithStabs;
-	atomsNeedingDebugNotes.reserve(1024);
-	const ld::relocatable::File* objFile = NULL;
-	bool objFileHasDwarf = false;
-	bool objFileHasStabs = false;
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit = state.sections.begin(); sit != state.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
-		for (std::vector<const ld::Atom*>::iterator ait = sect->atoms.begin(); ait != sect->atoms.end(); ++ait) {
-			const ld::Atom* atom = *ait;
+	const ld::relocatable::File* curObjFile = nullptr;
+	bool 						 curObjFileHasDwarf = false;
+	bool 					     curObjFileHasStabs = false;
+	std::map<const ld::relocatable::File*, std::vector<const ld::Atom*>> allStabs;
+	std::vector<const ld::relocatable::File*> fileOrder;
+	for (const ld::Internal::FinalSection* sect : state.sections) {
+		for (const ld::Atom* atom : sect->atoms) {
 			// no stabs for atoms that would not be in the symbol table
 			if ( atom->symbolTableInclusion() == ld::Atom::symbolTableNotIn )
 				continue;
-			if ( atom->symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages )
+			if ( (atom->symbolTableInclusion() == ld::Atom::symbolTableNotInFinalLinkedImages) && (_options.outputKind() != Options::kObjectFile) )
 				continue;
 			if ( atom->symbolTableInclusion() == ld::Atom::symbolTableInWithRandomAutoStripLabel )
 				continue;
-			// no stabs for absolute symbols
-			if ( atom->definition() == ld::Atom::definitionAbsolute ) 
+			// no stabs for absolute symbols or imported symbols
+			if ( atom->definition() == ld::Atom::definitionAbsolute )
+				continue;
+			if ( atom->definition() == ld::Atom::definitionProxy )
 				continue;
 			// no stabs for .eh atoms
 			if ( atom->contentType() == ld::Atom::typeCFI )
@@ -6905,45 +7833,50 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 			// no stabs for kernel dtrace probes
 			if ( (_options.outputKind() == Options::kStaticExecutable) && (strncmp(atom->name(), "__dtrace_probe$", 15) == 0) )
 				continue;
-			const ld::File* file = atom->file();
-			if ( file != NULL ) {
-				if ( file != objFile ) {
-					objFileHasDwarf = false;
-					objFileHasStabs = false;
-					objFile = dynamic_cast<const ld::relocatable::File*>(file);
-					if ( objFile != NULL ) {
-						switch ( objFile->debugInfo() ) {
+			// no stabs for empty atoms, they may overlap with other symbols which would make the stabs target ambiguous
+			if ( atom->size() == 0 )
+				continue;
+			if ( const ld::File* file = atom->file() ) {
+				if ( file != curObjFile ) {
+					curObjFile         = dynamic_cast<const ld::relocatable::File*>(file);
+					curObjFileHasDwarf = false;
+					curObjFileHasStabs = false;
+					if ( curObjFile != NULL ) {
+						switch ( curObjFile->debugInfo() ) {
 							case ld::relocatable::File::kDebugInfoNone:
 								break;
 							case ld::relocatable::File::kDebugInfoDwarf:
-								objFileHasDwarf = true;
+								curObjFileHasDwarf = true;
 								break;
 							case ld::relocatable::File::kDebugInfoStabs:
 							case ld::relocatable::File::kDebugInfoStabsUUID:
-								objFileHasStabs = true;
+								curObjFileHasStabs = true;
 								break;
 						}
 					}
+					if ( allStabs.count(curObjFile) == 0 )
+						fileOrder.push_back(curObjFile);
 				}
-				if ( objFileHasDwarf )
-					atomsNeedingDebugNotes.push_back(atom);
-				if ( objFileHasStabs ) {
+				if ( curObjFileHasDwarf ) {
+					allStabs[curObjFile].push_back(atom);
+				}
+				if ( curObjFileHasStabs ) {
 					atomsWithStabs.insert(atom);
-					if ( objFile != NULL )
-						filesSeenWithStabs.insert(objFile);
+					if ( curObjFile != NULL )
+						filesSeenWithStabs.insert(curObjFile);
 				}
 			}
 		}
 	}
-	
-	// sort by file ordinal then atom ordinal
-	std::sort(atomsNeedingDebugNotes.begin(), atomsNeedingDebugNotes.end(), DebugNoteSorter());
+
+	// sort fileOrder by command line order
+	std::sort(fileOrder.begin(), fileOrder.end(), [](const ld::relocatable::File* lhs, const ld::relocatable::File* rhs) {
+		return (lhs->ordinal() < rhs->ordinal());
+	});
 
 	// <rdar://problem/17689030> Add -add_ast_path option to linker which add N_AST stab entry to output
 	std::set<std::string> seenAstPaths;
-	const std::vector<const char*>&	astPaths = _options.astFilePaths();
-	for (std::vector<const char*>::const_iterator it=astPaths.begin(); it != astPaths.end(); it++) {
-		const char* path = *it;
+	for (const char* path : _options.astFilePaths()) {
 		if ( seenAstPaths.count(path) != 0 )
 			continue;
 		seenAstPaths.insert(path);
@@ -6962,31 +7895,48 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 	}
 	
 	// synthesize "debug notes" and add them to master stabs vector
-	const char* dirPath = NULL;
-	const char* filename = NULL;
+	const char* curDirPath  = nullptr;
+	const char* curFilename = nullptr;
+	const char* curTUPath   = nullptr;
 	bool wroteStartSO = false;
-	state.stabs.reserve(atomsNeedingDebugNotes.size()*4);
-	std::unordered_set<const char*, CStringHash, CStringEquals>  seenFiles;
-	for (std::vector<const ld::Atom*>::iterator it=atomsNeedingDebugNotes.begin(); it != atomsNeedingDebugNotes.end(); it++) {
-		const ld::Atom* atom = *it;
-		const ld::File* atomFile = atom->file();
-		const ld::relocatable::File* atomObjFile = dynamic_cast<const ld::relocatable::File*>(atomFile);
+	state.stabs.reserve(4096);
+	CStringSet seenFiles;
+
+	char* p = (char*)malloc(fileOrder.size() * PATH_MAX);
+	for (const ld::relocatable::File* atomObjFile : fileOrder ) {
+	  for (const ld::Atom* atom : allStabs[atomObjFile]) {
 		//fprintf(stderr, "debug note for %s\n", atom->name());
-		const char* newPath = atom->translationUnitSource();
-		if ( newPath != NULL ) {
-			const char* newDirPath;
-			const char* newFilename;
-			const char* lastSlash = strrchr(newPath, '/');
-			if ( lastSlash == NULL ) 
-				continue;
-			newFilename = lastSlash+1;
-			char* temp = strdup(newPath);
-			newDirPath = temp;
-			// gdb like directory SO's to end in '/', but dwarf DW_AT_comp_dir usually does not have trailing '/'
-			temp[lastSlash-newPath+1] = '\0';
+		if ( const char* newTUPath = atom->translationUnitSource() ) {
+			//fprintf(stderr, "  TU: %s\n", newTUPath);
+			const char* newDirPath = p;
+			const char* newFilename = nullptr;
 			// need SO's whenever the translation unit source file changes
-			if ( (filename == NULL) || (strcmp(newFilename,filename) != 0) || (strcmp(newDirPath,dirPath) != 0)) {
-				if ( filename != NULL ) {
+			if ( (curTUPath == nullptr) || (strcmp(curTUPath,newTUPath) != 0) ) {
+				curTUPath = newTUPath;
+				// copy full path to buffer and remember where last slash was
+				const char* s = newTUPath;
+				char* lastSlash = nullptr;
+				while (true) {
+					char c = *s++;
+					if ( c == '/' )
+						lastSlash = p;
+					*p++ = c;
+					if ( c == '\0' )
+						break;
+				}
+				// Not a single slash found - there should be at
+				// least one separating directory and filename.
+				if ( lastSlash == nullptr )
+					continue;
+				// lldb wants directory SO's to end in '/',
+				// shuffle leaf name over so nul can be inserted after last slash
+				*p++ = '\0';
+				for (char* s=p-2; s > lastSlash; --s) {
+					s[1] = s[0];
+				}
+				lastSlash[1] = '\0';
+				newFilename = lastSlash+2;
+				if ( curTUPath != nullptr ) {
 					// translation unit change, emit ending SO
 					ld::relocatable::File::Stab endFileStab;
 					endFileStab.atom		= NULL;
@@ -7019,7 +7969,7 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 				objStab.atom		= NULL;
 				objStab.type		= N_OSO;
 				// <rdar://problem/6337329> linker should put cpusubtype in n_sect field of nlist entry for N_OSO debug note entries
-				objStab.other		= atomFile->cpuSubType(); 
+				objStab.other		= atomObjFile->cpuSubType();
 				objStab.desc		= 1;
 				if ( atomObjFile != NULL ) {
 					objStab.string	= canonicalOSOPath(atomObjFile->debugInfoPath());
@@ -7029,20 +7979,18 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 						objStab.value	= atomObjFile->debugInfoModificationTime();
 				}
 				else {
-					objStab.string	= canonicalOSOPath(atomFile->path());
+					objStab.string	= canonicalOSOPath(atomObjFile->path());
 					if ( _options.zeroModTimeInDebugMap() )
 						objStab.value	= 0;
 					else
-						objStab.value	= atomFile->modificationTime();
+						objStab.value	= atomObjFile->modificationTime();
 				}
 				state.stabs.push_back(objStab);
 				wroteStartSO = true;
 				// add the source file path to seenFiles so it does not show up in SOLs
 				seenFiles.insert(newFilename);
-				char* fullFilePath;
-				asprintf(&fullFilePath, "%s%s", newDirPath, newFilename);
 				// add both leaf path and full path
-				seenFiles.insert(fullFilePath);
+				seenFiles.insert(newTUPath);
 
 				// <rdar://problem/34121435> Add linker support for propagating N_AST debug notes from .o files to linked image
 				if ( const std::vector<relocatable::File::AstTimeAndPath>* asts = atomObjFile->astFiles() ) {
@@ -7063,8 +8011,8 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 					}
 				}
 			}
-			filename = newFilename;
-			dirPath = newDirPath;
+			curFilename = newFilename;
+			curDirPath  = newDirPath;
 			if ( atom->section().type() == ld::Section::typeCode ) {
 				// Synthesize BNSYM and start FUN stabs
 				ld::relocatable::File::Stab beginSym;
@@ -7121,8 +8069,17 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 			}
 			else {
 				ld::relocatable::File::Stab globalsStab;
-				const char* name = atom->name();
-				if ( atom->scope() == ld::Atom::scopeTranslationUnit ) {
+				const char*      name      = atom->name();
+				std::string_view userName  = atom->getUserVisibleName();
+				if ( userName != name ) {
+					//  name had .llvm.* on the end, make a new string without that suffix
+					std::string* namestr = new std::string(userName);
+					name = namestr->c_str();
+				}
+				if ( strcmp(atom->section().segmentName(), "__LLVM") == 0 ) {
+					// no debug notes for meta data
+				}
+				else if ( atom->scope() == ld::Atom::scopeTranslationUnit ) {
 					// Synthesize STSYM stab for statics
 					globalsStab.atom		= atom;
 					globalsStab.type		= N_STSYM;
@@ -7143,6 +8100,7 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 					state.stabs.push_back(globalsStab);
 				}
 			}
+		  }
 		}
 	}
 
@@ -7158,9 +8116,17 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 		state.stabs.push_back(endFileStab);
 	}
 
+	// <rdar://66170674> sort .o files into canonical order
+	std::vector<const ld::relocatable::File*> orderedFilesSeen;
+	for (const ld::relocatable::File* obj : filesSeenWithStabs)
+		orderedFilesSeen.push_back(obj);
+	std::sort(orderedFilesSeen.begin(), orderedFilesSeen.end(), [](const ld::relocatable::File* lhs, const ld::relocatable::File* rhs) {
+		return (lhs->ordinal() < rhs->ordinal());
+	});
+
 	// copy any stabs from .o files
 	bool deadStripping = _options.deadCodeStrip();
-	for (const ld::relocatable::File* obj : filesSeenWithStabs) {
+	for (const ld::relocatable::File* obj : orderedFilesSeen) {
 		const std::vector<ld::relocatable::File::Stab>* filesStabs = obj->stabs();
 		if ( filesStabs != NULL ) {
 			for (const ld::relocatable::File::Stab& stab : *filesStabs ) {
@@ -7195,10 +8161,110 @@ void OutputFile::synthesizeDebugNotes(ld::Internal& state)
 			}
 		}
 	}
-
 }
 
-void OutputFile::ChainedFixupBinds::ensureTarget(const ld::Atom* atom, uint64_t addend)
+void OutputFile::buildLINKEDITContent(ld::Internal& state)
+{
+	dispatch_group_t 		group = dispatch_group_create();
+	// ld64-port: QOS_CLASS_USER_INITIATED -> DISPATCH_QUEUE_PRIORITY_HIGH
+	dispatch_queue_global_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
+
+	// phase 1: build state.stabs and _importedAtoms, _exportedAtoms, _localAtoms in parallel
+	__block const char* exceptionMsg = nullptr;
+	dispatch_group_async(group, queue, ^{
+		try {
+			this->synthesizeDebugNotes(state);	// needs state.section.atoms, updates: state.stabs
+		}
+		catch (const char* msg) {
+				exceptionMsg = msg;
+		}
+	});
+	dispatch_group_async(group, queue, ^{
+		try {
+			this->partitionSymbolTable(state);	// needs state.section.atoms, updates: _importedAtoms, _exportedAtoms, _localAtoms, `Atom::_outputSymbolIndex`
+		}
+		catch (const char* msg) {
+				exceptionMsg = msg;
+		}
+	});
+	dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+	if ( exceptionMsg != nullptr )
+		throw exceptionMsg;
+
+	// phase 2: once stabs are built and atoms paritioned into symbol table slices, the symbol table indexes can be recorded
+	assignSymbolIndexes(state);
+
+	// phase 3: build linkedit parts in parallel that depend on results of phase 1
+	if ( _hasDyldInfo || _hasSectionRelocations || _hasLocalRelocations || _hasExternalRelocations || _hasThreadedPageStarts ) {
+		dispatch_group_async(group, queue, ^{
+			try {
+				this->buildLinkEditOpcodes(state);	// needs state.section.atoms, `Atom::_outputSymbolIndex`, updates: _rebasingInfoAtom, _bindingInfoAtom, _weakBindingInfoAtom, _weakBindingInfoAtom, _sectionsRelocationsAtom
+			}
+			catch (const char* msg) {
+				exceptionMsg = msg;
+			}
+		});
+	}
+	else if ( _hasChainedFixups ) {
+		dispatch_group_async(group, queue, ^{
+			try {
+				this->buildChainedFixupInfo(state);  // needs state.section.atoms, updates: _chainedFixupSegments, _importedSymbolsCount, _chainedInfoAtom
+			}
+			catch (const char* msg) {
+				exceptionMsg = msg;
+			}
+		});
+	}
+	if ( _options.sharedRegionEligible() || _options.emitSharedRegionMarker() ) {
+		dispatch_group_async(group, queue, ^{
+			this->makeSplitSegInfo(state);	 // needs state.section.atoms, updates: _splitSegInfoAtom
+			_splitSegInfoAtom->encode();
+		});
+	}
+	if ( _exportInfoAtom != nullptr ) {
+		dispatch_group_async(group, queue, ^{
+				try {
+					_exportInfoAtom->encode(); 		// needs _exportedAtoms, updates: _exportInfoAtom
+				} catch ( const char* msg ) {
+					exceptionMsg = msg;
+				}
+		});
+	}
+	dispatch_group_async(group, queue, ^{
+		try {
+			_symbolTableAtom->encode();			// needs _importedAtoms, _exportedAtoms, _localAtoms, state.stabs, updates: _symbolTableAtom
+			_indirectSymbolTableAtom->encode(); // needs state.section.atoms, `Atom::_outputSymbolIndex`, updates:  _indirectSymbolTableAtom
+		}
+		catch (const char* msg) {
+			exceptionMsg = msg;
+		}
+	});
+	if ( _functionStartsAtom != nullptr ) {
+		dispatch_group_async(group, queue, ^{
+			_functionStartsAtom->encode();	// needs state.section.atoms
+		});
+	}
+	if ( _dataInCodeAtom != nullptr ) {
+		dispatch_group_async(group, queue, ^{
+			_dataInCodeAtom->encode();		// needs state.section.atoms
+		});
+	}
+	if ( _optimizationHintsAtom != nullptr ) {
+		dispatch_group_async(group, queue, ^{
+			_optimizationHintsAtom->encode(); // needs state.section.atoms
+		});
+	}
+	dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+
+	dispatch_release(group);
+
+	if ( exceptionMsg != nullptr )
+		throw exceptionMsg;
+}
+
+
+
+void OutputFile::ChainedFixupBinds::ensureTarget(const ld::Atom* atom, bool authPtr, uint64_t addend)
 {
 	if ( addend == 0 ) {
 		// special case normal case of addend==0 to use map to be fast
@@ -7215,10 +8281,20 @@ void OutputFile::ChainedFixupBinds::ensureTarget(const ld::Atom* atom, uint64_t 
 		++index;
 	}
 	_bindsTargets.push_back({atom, addend});
-	if ( addend > 0xFFFFFFFF )
-		_hasHugeAddends = true;
-	else
-		_hasLargeAddends = true;		// any addend kept in the import table needs a format with an addend field
+	if ( authPtr )  {
+		// arm64e auth-pointer binds have no bit for addend, so any addend means wide import table
+		// dyld_chained_import_addend holds a signed 32-bit addend
+		if ( (int64_t)addend != (int32_t)addend )
+			_hasHugeAddends = true;
+		else
+			_hasLargeAddends = true;
+	}
+	else {
+		if ( (int64_t)addend != (int32_t)addend )
+			_hasHugeAddends = true;
+		else if ( addend > 255 )
+			_hasLargeAddends = true;
+	}
 }
 
 uint32_t OutputFile::ChainedFixupBinds::count() const
@@ -7234,6 +8310,19 @@ bool OutputFile::ChainedFixupBinds::hasLargeAddends() const
 bool OutputFile::ChainedFixupBinds::hasHugeAddends() const
 {
 	return _hasHugeAddends;
+}
+
+bool OutputFile::ChainedFixupBinds::hasHugeSymbolStrings() const
+{
+	// we need to see if total size of all imported symbols will be >= 8MB
+	// 99.9% of binaries have less than 10,000 imports and easily fit in 8MB of strings
+	if ( _bindsTargets.size() < 9000 )
+		return false;
+	uint32_t totalStringSize = 0;
+	for (const AtomAndAddend& entry : _bindsTargets) {
+		totalStringSize += (strlen(entry.atom->name())+1);
+	}
+	return ( totalStringSize >= 0x00800000);
 }
 
 void OutputFile::ChainedFixupBinds::forEachBind(void (^callback)(unsigned bindOrdinal, const ld::Atom* importAtom, uint64_t addend))

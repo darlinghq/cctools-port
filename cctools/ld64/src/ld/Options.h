@@ -35,11 +35,14 @@
 #include <vector>
 #include <unordered_set>
 #include <unordered_map>
+#if 0 // ld64-port
+#include <xpc/xpc.h>
+#endif
 
 #include "ld.hpp"
 #include "Snapshot.h"
 #include "MachOFileAbstraction.hpp"
-
+#include "Containers.h"
 
 extern void throwf (const char* format, ...) __attribute__ ((noreturn,format(printf, 1, 2)));
 extern void warning(const char* format, ...) __attribute__((format(printf, 1, 2)));
@@ -49,21 +52,59 @@ class Snapshot;
 class LibraryOptions
 {
 public:
+
+	// Loading mode of static archives.
+	enum class ArchiveLoadMode {
+		unknown,
+		lazy, // lazily load .o files only when their symbols are referenced
+		parseObjects, // parse all .o files, but still load their atoms lazily
+		objc, // loading all .o files with objc metadata
+		forceLoad // always load all .o files
+	};
+
 	LibraryOptions() : fWeakImport(false), fReExport(false), fBundleLoader(false), 
-						fLazyLoad(false), fUpward(false), fIndirectDylib(false), 
-						fForceLoad(false) {}
+						fUpward(false), fIndirectDylib(false), fNeeded(false),
+						fStaticLibMode(ArchiveLoadMode::unknown), fLoadHidden(false) {}
+
 	// for dynamic libraries
 	bool		fWeakImport;
 	bool		fReExport;
 	bool		fBundleLoader;
-	bool		fLazyLoad;
 	bool		fUpward;
 	bool		fIndirectDylib;
+	bool		fNeeded;
 	// for static libraries
-	bool		fForceLoad;
+	ArchiveLoadMode fStaticLibMode;
+	bool		fLoadHidden;
 };
 
 
+inline bool isCompilerSupportLib(const char* path) {
+	const char* libName = strrchr(path, '/');
+	if ( libName == nullptr )
+		return false;
+	if ( strncmp(libName, "/libclang_rt", 12) == 0 )
+		return true;
+	if ( strncmp(libName, "/libcompiler-rt", 15) == 0 )
+		return true;
+	return false;
+}
+
+inline bool isSwiftLib(const char* path) {
+	const char* libName = strrchr(path, '/');
+	if ( libName == nullptr )
+		return false;
+	return strncmp(libName, "/libswift", 9);
+}
+
+enum class OptimizationLevel
+{
+    // note: the values/order matters for analytics
+    O0, O1, O2, O3,
+    Os = 10, Oz,
+    unknown = 254,
+    unspecified = 255,
+};
 
 //
 // The public interface to the Options class is the abstract representation of what work the linker
@@ -155,10 +196,14 @@ public:
 		}
 
         // Create an empty FileInfo. The path can be set implicitly by checkFileExists().
-        FileInfo() : path(NULL), modTime(-1), options(), fromFileList(false), isInlined(false) {};
+		FileInfo(const Options& options) : path(NULL), modTime(-1), options(), fromFileList(false), isInlined(false) {
+			this->options.fStaticLibMode = options.getArchiveLoadMode();
+		};
         
         // Create a FileInfo for a specific path, but does not stat the file.
-        FileInfo(const char *_path) : path(strdup(_path)), modTime(-1), options(), fromFileList(false), isInlined(false) {};
+		FileInfo(const Options& options, const char *_path) : path(strdup(_path)), modTime(-1), options(), fromFileList(false), isInlined(false) {
+			this->options.fStaticLibMode = options.getArchiveLoadMode();
+		};
 
         ~FileInfo() { if (path) ::free((void*)path); }
         
@@ -205,6 +250,7 @@ public:
 	struct SectionAlignment {
 		const char*				segmentName;
 		const char*				sectionName;
+		const char*				alignmentStr;
 		uint8_t					alignment;
 	};
 
@@ -271,20 +317,23 @@ public:
 	const std::vector<FileInfo>&		getInputFiles() const { return fInputFiles; }
 
 	cpu_type_t					architecture() const { return fArchitecture; }
-	bool						preferSubArchitecture() const { return fHasPreferredSubType; }
-	cpu_subtype_t				subArchitecture() const { return fSubArchitecture; }
+	cpu_subtype_t				subArchitecture() const { return fSubArchitecture & ~CPU_SUBTYPE_MASK; }
+	uint8_t						subArchitectureFlags() const { return (fSubArchitecture & CPU_SUBTYPE_MASK) >> 24; }
 	cpu_type_t                  fallbackArchitecture() const { return fFallbackArchitecture; }
 	cpu_subtype_t				fallbackSubArchitecture() const { return fFallbackSubArchitecture; }
 	bool						allowSubArchitectureMismatches() const { return fAllowCpuSubtypeMismatches; }
 	bool						enforceDylibSubtypesMatch() const { return fEnforceDylibSubtypesMatch; }
 	bool						warnOnSwiftABIVersionMismatches() const { return fWarnOnSwiftABIVersionMismatches; }
+	bool						warnOnClassROSigningMismatches() const { return fWarnOnClassROSigningMismatches; }
 	bool						forceCpuSubtypeAll() const { return fForceSubtypeAll; }
 	const char*					architectureName() const { return fArchitectureName; }
 	void						setInferredArch(cpu_type_t, cpu_subtype_t subtype);
 	void						setInferredPlatform(ld::Platform platform, uint32_t minOsVers);
-	bool						archSupportsThumb2() const { return fArchSupportsThumb2; }
+	Thumb2Support				archThumb2Support() const { return fArchThumb2Support; }
+	bool						archSupportsThumb2() const { return archThumb2Support() == Thumb2Support::all; }
 	OutputKind					outputKind() const { return fOutputKind; }
 	bool						dyldLoadsOutput() const;
+	bool						dyldOrKernelLoadsOutput() const;
 	bool						bindAtLoad() const { return fBindAtLoad; }
 	NameSpace					nameSpace() const { return fNameSpace; }
 	const char*					installPath() const;			// only for kDynamicLibrary
@@ -296,6 +345,7 @@ public:
 	uint64_t					baseAddress() const { return fBaseAddress; }
 	uint64_t					maxAddress() const { return fMaxAddress; }
 	bool						keepPrivateExterns() const { return fKeepPrivateExterns; }		// only for kObjectFile
+	void 						addInterpose(const char* name) const;
 	bool						interposable(const char* name) const;
 	bool						hasExportRestrictList() const { return (fExportMode != kExportDefault); }	// -exported_symbol or -unexported_symbol
 	bool						hasExportMaskList() const { return (fExportMode == kExportSome); }		// just -exported_symbol
@@ -305,12 +355,13 @@ public:
 	bool						allGlobalsAreDeadStripRoots() const;
 	bool						shouldExport(const char*) const;
 	bool						shouldReExport(const char*) const;
-	std::vector<const char*>	exportsData() const;
 	bool						ignoreOtherArchInputFiles() const { return fIgnoreOtherArchFiles; }
 	bool						traceDylibs() const	{ return fTraceDylibs; }
 	bool						traceArchives() const { return fTraceArchives; }
 	bool						traceEmitJSON() const { return fTraceEmitJSON; }
 	bool						deadCodeStrip()	const	{ return fDeadStrip; }
+	bool						removeSwiftReflectionMetadataSections()	const	{ return fRemoveSwiftReflectionMetadataSections; }
+	bool						removeDwarfUnwindSections() const { return fRemoveDwarfUnwindSections; }
 	UndefinedTreatment			undefinedTreatment() const { return fUndefinedTreatment; }
 	uint32_t 					minOSversion(const ld::Platform& platform) const;
 	bool						messagesPrefixedWithArchitecture();
@@ -320,38 +371,31 @@ public:
 	const std::vector<const char*>&	allowableClients() const { return fAllowableClients; }
 	const char*					clientName() const { return fClientName; }
 	const char*					initFunctionName() const { return fInitFunctionName; }			// only for kDynamicLibrary
-	const char*					dotOutputFile();
+	const char*					dotOutputFile() const;
 	uint64_t					pageZeroSize() const { return fZeroPageSize; }
+	bool						implicitPageZero() const { return fImplicitPageZero; }
 	bool						hasCustomStack() const { return (fStackSize != 0); }
 	uint64_t					customStackSize() const { return fStackSize; }
 	uint64_t					customStackAddr() const { return fStackAddr; }
 	bool						hasExecutableStack() const { return fExecutableStack; }
 	bool						hasNonExecutableHeap() const { return fNonExecutableHeap; }
-#ifdef DARLING
-	// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 	UndefinesIterator			initialUndefinesBegin() const { return fInitialUndefines.data(); }
 	UndefinesIterator			initialUndefinesEnd() const { return fInitialUndefines.data() + fInitialUndefines.size(); }
-#else // !DARLING
-	UndefinesIterator			initialUndefinesBegin() const { return &fInitialUndefines[0]; }
-	UndefinesIterator			initialUndefinesEnd() const { return &fInitialUndefines[fInitialUndefines.size()]; }
-#endif // DARLING
 	const std::vector<const char*>&	initialUndefines() const { return fInitialUndefines; }
 	bool						printWhyLive(const char* name) const;
+	bool						printWhyLive() const { return !fWhyLive.empty(); }
 	uint32_t					minimumHeaderPad() const { return fMinimumHeaderPad; }
 	bool						maxMminimumHeaderPad() const { return fMaxMinimumHeaderPad; }
-#ifdef DARLING
-	// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 	ExtraSection::const_iterator	extraSectionsBegin() const { return fExtraSections.data(); }
 	ExtraSection::const_iterator	extraSectionsEnd() const { return fExtraSections.data() + fExtraSections.size(); }
-#else // !DARLING
-	ExtraSection::const_iterator	extraSectionsBegin() const { return &fExtraSections[0]; }
-	ExtraSection::const_iterator	extraSectionsEnd() const { return &fExtraSections[fExtraSections.size()]; }
-#endif // DARLING
 	CommonsMode					commonsMode() const { return fCommonsMode; }
 	bool						warnCommons() const { return fWarnCommons; }
 	bool						keepRelocations();
 	FileInfo					findFile(const std::string &path, const ld::dylib::File* fromDylib=nullptr) const;
 	bool						findFile(const std::string &path, const std::vector<std::string> &tbdExtensions, FileInfo& result) const;
+
+	LibraryOptions::ArchiveLoadMode			getArchiveLoadMode() const;
+	bool						forceLoadSwiftLibs() const { return fForceLoadSwiftLibs; }
 #ifdef TAPI_SUPPORT
 	bool						hasInlinedTAPIFile(const std::string &path) const;
 	tapi::LinkerInterfaceFile*	findTAPIFile(const std::string &path) const;
@@ -361,21 +405,16 @@ public:
 	bool						pauseAtEnd() { return fPause; }
 	bool						printStatistics() const { return fStatistics; }
 	bool						printArchPrefix() const { return fMessagesPrefixedWithArchitecture; }
-	void						gotoClassicLinker(int argc, const char* argv[]);
+	void						gotoPrimeLinker(int argc, const char* argv[]);
 	bool						sharedRegionEligible() const { return fSharedRegionEligible; }
+	bool						emitSharedRegionMarker() const { return fAddMarkerForCacheIneligibleDylibs; }
 	bool						printOrderFileStatistics() const { return fPrintOrderFileStatistics; }
 	const char*					orderFilePath() const { return fOrderFilePath; }
 	const char*					dTraceScriptName() { return fDtraceScriptName; }
 	bool						dTrace() { return (fDtraceScriptName != NULL); }
 	unsigned long				orderedSymbolsCount() const { return fOrderedSymbols.size(); }
-#ifdef DARLING
-	// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 	OrderedSymbolsIterator		orderedSymbolsBegin() const { return fOrderedSymbols.data(); }
 	OrderedSymbolsIterator		orderedSymbolsEnd() const { return fOrderedSymbols.data() + fOrderedSymbols.size(); }
-#else // !DARLING
-	OrderedSymbolsIterator		orderedSymbolsBegin() const { return &fOrderedSymbols[0]; }
-	OrderedSymbolsIterator		orderedSymbolsEnd() const { return &fOrderedSymbols[fOrderedSymbols.size()]; }
-#endif // DARLING
 	uint64_t					baseWritableAddress() { return fBaseWritableAddress; }
 	uint64_t					segmentAlignment() const { return fSegmentAlignment; }
 	uint64_t					segPageSize(const char* segName) const;
@@ -402,7 +441,6 @@ public:
 	bool						allowTextRelocs() const { return fAllowTextRelocs; }
 	bool						warnAboutTextRelocs() const { return fWarnTextRelocs; }
 	bool						kextsUseStubs() const { return fKextsUseStubs; }
-	bool						usingLazyDylibLinking() const { return fUsingLazyDylibLinking; }
 	bool						verbose() const { return fVerbose; }
 	bool						makeEncryptable() const { return fEncryptable; }
 	bool						needsUnwindInfoSection() const { return fAddCompactUnwindEncoding; }
@@ -414,17 +452,12 @@ public:
 	const std::vector<const char*>&	astFilePaths() const{ return fASTFilePaths; }
 	bool						makeCompressedDyldInfo() const { return fMakeCompressedDyldInfo; }
 	bool						makeThreadedStartsSection() const { return fMakeThreadedStartsSection; }
-	bool						hasExportedSymbolOrder();
-	bool						exportedSymbolOrder(const char* sym, unsigned int* order) const;
-	bool						orderData() { return fOrderData; }
 	bool						errorOnOtherArchFiles() const { return fErrorOnOtherArchFiles; }
 	bool						markAutoDeadStripDylib() const { return fMarkDeadStrippableDylib; }
 	bool						removeEHLabels() const { return fNoEHLabels; }
 	bool						useSimplifiedDylibReExports() const { return fUseSimplifiedDylibReExports; }
 	bool						objCABIVersion2POverride() const { return fObjCABIVersion2Override; }
 	bool						useUpwardDylibs() const { return fCanUseUpwardDylib; }
-	bool						fullyLoadArchives() const { return fFullyLoadArchives; }
-	bool						loadAllObjcObjectsFromArchives() const { return fLoadAllObjcObjectsFromArchives; }
 	bool						autoOrderInitializers() const { return fAutoOrderInitializers; }
 	bool						optimizeZeroFill() const { return fOptimizeZeroFill; }
 	bool						mergeZeroFill() const { return fMergeZeroFill; }
@@ -442,9 +475,6 @@ public:
 	const char*					dyldInstallPath() const { return fDyldInstallPath; }
 	bool						warnWeakExports() const { return fWarnWeakExports; }
 	bool						noWeakExports() const { return fNoWeakExports; }
-	bool						objcGcCompaction() const { return fObjcGcCompaction; }
-	bool						objcGc() const { return fObjCGc; }
-	bool						objcGcOnly() const { return fObjCGcOnly; }
 	bool						canUseThreadLocalVariables() const { return fTLVSupport; }
 	bool						forceLegacyVersionLoadCommands() const { return fForceLegacyVersionLoadCommands; }
 	bool						shouldUseBuildVersion(ld::Platform plat, uint32_t minOSvers) const;
@@ -460,8 +490,6 @@ public:
 	const char*					tempLtoObjectPath() const { return fTempLtoObjectPath; }
 	const char*					overridePathlibLTO() const { return fOverridePathlibLTO; }
 	const char*					mcpuLTO() const { return fLtoCpu; }
-	const char*					kextObjectsPath() const { return fKextObjectsDirPath; }
-	int							kextObjectsEnable() const { return fKextObjectsEnable; }
 	const char*					toolchainPath() const { return fToolchainPath; }
 	bool						objcCategoryMerging() const { return fObjcCategoryMerging; }
 	bool						pageAlignDataAtoms() const { return fPageAlignDataAtoms; }
@@ -473,7 +501,6 @@ public:
 	bool						traceSymbolLayout() const { return fTraceSymbolLayout; }
 	bool						markAppExtensionSafe() const { return fMarkAppExtensionSafe; }
 	bool						checkDylibsAreAppExtensionSafe() const { return fCheckAppExtensionSafe; }
-	bool						forceLoadSwiftLibs() const { return fForceLoadSwiftLibs; }
 	bool						bundleBitcode() const { return fBundleBitcode; }
 	bool						hideSymbols() const { return fHideSymbols; }
 	bool						verifyBitcode() const { return fVerifyBitcode; }
@@ -483,12 +510,18 @@ public:
 	bool						makeInitializersIntoOffsets() const { return fMakeInitializersIntoOffsets; }
 	bool						useLinkedListBinding() const { return fUseLinkedListBinding; }
 	bool						makeChainedFixups() const { return fMakeChainedFixups; }
+	bool						makeRebaseSection() const { return fMakeRebaseSection; }
+	bool					    chainedFixupsSectionUseVMOffsets() const { return fChainedFixupsSectionUseVMOffsets; }
+	bool						stealPointersFixupChains() const { return fFixupChainsStealPointers; }
 #if SUPPORT_ARCH_arm64e
 	bool						useAuthenticatedStubs() const { return fUseAuthenticatedStubs; }
 	bool						supportsAuthenticatedPointers() const { return fSupportsAuthenticatedPointers; }
+	bool						useAuthDataSegment() const { return fUseAuthDataSegment; }
 #endif
+	bool						supportPackingText() const { return fSupportPackingText; }
 	bool						noLazyBinding() const { return fNoLazyBinding; }
 	bool						debugVariant() const { return fDebugVariant; }
+	bool						isKernel() const { return fKernel; }
 	const char*					reverseSymbolMapPath() const { return fReverseMapPath; }
 	std::string					reverseMapTempPath() const { return fReverseMapTempPath; }
 	bool						ltoCodegenOnly() const { return fLTOCodegenOnly; }
@@ -525,15 +558,22 @@ public:
 								linkerOptions() const { return fLinkerOptions; }
 	FileInfo					findFramework(const char* frameworkName) const;
 	FileInfo					findLibrary(const char* rootName, bool dylibsOnly=false) const;
+	bool						armFirmwareVariant() const;
 	bool						armUsesZeroCostExceptions() const;
 	const std::vector<SectionRename>& sectionRenames() const { return fSectionRenames; }
 	const std::vector<SegmentRename>& segmentRenames() const { return fSegmentRenames; }
-	bool						moveRoSymbol(const char* symName, const char* filePath, const char*& seg, bool& wildCardMatch) const;
-	bool						moveRwSymbol(const char* symName, const char* filePath, const char*& seg, bool& wildCardMatch) const;
+	bool						moveRoSymbol(const std::string_view symName, const char* filePath, const char*& seg, bool& wildCardMatch) const;
+	bool						moveRwSymbol(const std::string_view symName, const char* filePath, const char*& seg, bool& wildCardMatch) const;
 	bool						moveAXMethodList(const char* className) const;
 	const ld::VersionSet& 		platforms() const { return fPlatforms; }
 	const std::vector<const char*>&	sdkPaths() const { return fSDKPaths; }
 	bool						internalSDK() const { return fInternalSDK; }
+	bool						adHocSign() const { return fAdHocSign; }
+	bool						platformMismatchesAreWarning() const { return fPlatformMismatchesAreWarning; }
+	bool						warnUnusedDylibs() const { return fWarnUnusedDylibs; }
+	bool						useObjCRelativeMethodLists() const { return fUseObjCRelativeMethodLists; }
+	bool						objcSmallStubs() const { return fObjcSmallStubs; }
+	bool						runHugePass() const { return fRunHugePass; }
 	std::vector<std::string>	writeBitcodeLinkOptions() const;
 	std::string					getSDKVersionStr() const;
 	uint8_t						maxDefaultCommonAlign() const { return fMaxDefaultCommonAlign; }
@@ -551,28 +591,29 @@ public:
 	const char*					buildContextName() const { return fBuildContextName; }
 	bool 						sharedCacheEligiblePath(const char* path) const;
 	const char* 				debugMapObjectPrefixPath() const { return fOSOPrefixPath; }
+	bool						fromSDK(const char* path) const;
+	bool						ltoSoftloadRuntimeSymbols() const { return fLTOSoftloadRuntimeSymbols; }
 
 	static uint32_t				parseVersionNumber32(const char*);
 
 private:
-	typedef std::unordered_map<const char*, unsigned int, ld::CStringHash, ld::CStringEquals> NameToOrder;
-	typedef std::unordered_set<const char*, ld::CStringHash, ld::CStringEquals>  NameSet;
+	using NameToOrder = ld::CStringMap<unsigned int>;
+	using NameSet = ld::CStringSet;
 	enum ExportMode { kExportDefault, kExportSome, kDontExportSome };
 	enum LibrarySearchMode { kSearchDylibAndArchiveInEachDir, kSearchAllDirsForDylibsThenAllDirsForArchives };
 	enum InterposeMode { kInterposeNone, kInterposeAllExternal, kInterposeSome };
+	enum SymbolMatchingMode { kAllowWildcards, kDisallowWildcards };
 
 	class SetWithWildcards {
 	public:
-		void					insert(const char*);
+		void					insert(const char*, SymbolMatchingMode);
 		bool					contains(const char*, bool* wildCardMatch=NULL) const;
 		bool					containsWithPrefix(const char* symbol, const char* file, bool& wildCardMatch) const;
 		bool					containsNonWildcard(const char*) const;
 		bool					empty() const			{ return fRegular.empty() && fWildCard.empty(); }
 		bool					hasWildCards() const	{ return !fWildCard.empty(); }
-		NameSet::const_iterator		regularBegin() const	{ return fRegular.begin(); }    // ld64-port: NameSet::iterator -> NameSet::const_iterator
-		NameSet::const_iterator		regularEnd() const		{ return fRegular.end(); }      // ld64-port: NameSet::iterator -> NameSet::const_iterator
+		const NameSet&                          regular() const { return fRegular; }
 		void					remove(const NameSet&); 
-		std::vector<const char*>		data() const;
 	private:
 		static bool				hasWildCards(const char*);
 		bool					wildCardMatch(const char* pattern, const char* candidate) const;
@@ -592,16 +633,18 @@ private:
 		std::string			path;
 	};
 
-	const char*					checkForNullArgument(const char* argument_name, const char* arg) const;
+	const char*					checkForNullArgument(const char* argument_name, const char* arg, bool allowDashArg=false) const;
 	const char*					checkForNullVersionArgument(const char* argument_name, const char* arg) const;
 	void						parse(int argc, const char* argv[]);
 	void						checkIllegalOptionCombinations();
 	void						buildSearchPaths(int argc, const char* argv[]);
 	void						parseArch(const char* architecture);
 	void						selectFallbackArch(const char *architecture);
-	FileInfo					findFramework(const char* rootName, const char* suffix) const;
+	FileInfo					findFramework(const char* rootName, const char* suffix, bool useCurrentVersion=false) const;
 	bool						checkForFile(const char* format, const char* dir, const char* rootName,
 											 FileInfo& result) const;
+	bool						checkForFileWithSuffix(const char* possiblePath, FileInfo& result) const;
+	bool						findFileWithSuffix(const std::string &path, const std::vector<std::string> &tbdExtensions, FileInfo& result) const;
 	uint64_t					parseVersionNumber64(const char*);
 	std::string					getVersionString32(uint32_t ver) const;
 	std::string					getVersionString64(uint64_t ver) const;
@@ -612,7 +655,7 @@ private:
 	void						addSubLibrary(const char* name);
 	void						loadFileList(const char* fileOfPaths, ld::File::Ordinal baseOrdinal);
 	uint64_t					parseAddress(const char* addr);
-	void						loadExportFile(const char* fileOfExports, const char* option, SetWithWildcards& set);
+	void						loadExportFile(const char* fileOfExports, const char* option, SetWithWildcards& set, SymbolMatchingMode match_mode);
 	void						parseAliasFile(const char* fileOfAliases);
 	void						parsePreCommandLineEnvironmentSettings();
 	void						parsePostCommandLineEnvironmentSettings();
@@ -623,7 +666,8 @@ private:
 	CommonsMode					parseCommonsTreatment(const char* mode);
 	Treatment					parseTreatment(const char* treatment);
 	void						reconfigureDefaults();
-	void						checkForClassic(int argc, const char* argv[]);
+	void						expandResponseFiles(int& argc, const char**& argv);
+	void						setupCrashReportInfo(int argc, const char* argv[]);
 	void						parseSegAddrTable(const char* segAddrPath, const char* installPath);
 	void						addLibrary(const FileInfo& info);
 	void						warnObsolete(const char* arg);
@@ -631,10 +675,14 @@ private:
 	void						loadSymbolOrderFile(const char* fileOfExports, NameToOrder& orderMapping);
 	void						addSectionRename(const char* srcSegment, const char* srcSection, const char* dstSegment, const char* dstSection);
 	void						addSegmentRename(const char* srcSegment, const char* dstSegment);
-	void						addSymbolMove(const char* dstSegment, const char* symbolList, std::vector<SymbolsMove>& list, const char* optionName);
+	void						addSymbolMove(const char* dstSegment, const char* symbolList, std::vector<SymbolsMove>& list, const char* optionName, SymbolMatchingMode);
 	void						cannotBeUsedWithBitcode(const char* arg);
 	void						loadImplictZipperFile(const char *path,std::vector<const char*>& paths);
 	void 						inferArchAndPlatform();
+#if 0 // ld64-port
+	xpc_object_t 		makeAnalyticsObject() const;
+	void						sendAnalytics() const;
+#endif
 
 
 //	ObjectFile::ReaderOptions			fReaderOptions;
@@ -646,15 +694,16 @@ private:
 	cpu_subtype_t						fFallbackSubArchitecture;
 	const char*							fArchitectureName;
 	OutputKind							fOutputKind;
-	bool								fHasPreferredSubType;
-	bool								fArchSupportsThumb2;
+	Thumb2Support						fArchThumb2Support;
 	bool								fBindAtLoad;
 	bool								fKeepPrivateExterns;
 	bool								fIgnoreOtherArchFiles;
 	bool								fErrorOnOtherArchFiles;
 	bool								fForceSubtypeAll;
-	InterposeMode						fInterposeMode;
+	mutable InterposeMode				fInterposeMode;
 	bool								fDeadStrip;
+	bool 								fRemoveSwiftReflectionMetadataSections;
+	bool								fRemoveDwarfUnwindSections;
 	NameSpace							fNameSpace;
 	uint32_t							fDylibCompatVersion;
 	uint64_t							fDylibCurrentVersion;
@@ -666,13 +715,12 @@ private:
 	uint64_t							fBaseWritableAddress;
 	SetWithWildcards					fExportSymbols;
 	SetWithWildcards					fDontExportSymbols;
-	SetWithWildcards					fInterposeList;
+	mutable SetWithWildcards			fInterposeList;
 	SetWithWildcards					fForceWeakSymbols;
 	SetWithWildcards					fForceNotWeakSymbols;
 	SetWithWildcards					fReExportSymbols;
 	SetWithWildcards					fForceCoalesceSymbols;
 	NameSet								fRemovedExports;
-	NameToOrder							fExportSymbolsOrder;
 	ExportMode							fExportMode;
 	LibrarySearchMode					fLibrarySearchMode;
 	UndefinedTreatment					fUndefinedTreatment;
@@ -692,6 +740,9 @@ private:
 	const char*							fMapPath;
 	const char*							fDyldInstallPath;
 	const char*							fLtoCachePath;
+	bool										fLTOSoftloadRuntimeSymbols;
+	bool										fLTOSoftloadRuntimeSymbolsForceOn;
+	bool										fLTOSoftloadRuntimeSymbolsForceOff;
 	bool								fLtoPruneIntervalOverwrite;
 	int									fLtoPruneInterval;
 	int									fLtoPruneAfter;
@@ -699,8 +750,6 @@ private:
 	const char*							fTempLtoObjectPath;
 	const char*							fOverridePathlibLTO;
 	const char*							fLtoCpu;
-	int     							fKextObjectsEnable;
-	const char*							fKextObjectsDirPath;
 	const char*							fToolchainPath;
 	const char*							fOrderFilePath;
 	uint64_t							fZeroPageSize;
@@ -708,11 +757,13 @@ private:
 	uint64_t							fStackAddr;
 	uint64_t							fSourceVersion;
 	uint32_t							fSDKVersion;
+	bool							    fImplicitPageZero;
 	bool								fExecutableStack;
 	bool								fNonExecutableHeap;
 	bool								fDisableNonExecutableHeap;
 	uint32_t							fMinimumHeaderPad;
 	uint64_t							fSegmentAlignment;
+	bool								fForceAlignment;
 	CommonsMode							fCommonsMode;
 	enum UUIDMode						fUUIDMode;
 	SetWithWildcards					fLocalSymbolsIncluded;
@@ -728,6 +779,7 @@ private:
 	bool								fPrintOptions;
 	bool								fSharedRegionEligible;
 	bool								fSharedRegionEligibleForceOff;
+	bool								fAddMarkerForCacheIneligibleDylibs = false;
 	bool								fPrintOrderFileStatistics;
 	bool								fReadOnlyx86Stubs;
 	bool								fPositionIndependentExecutable;
@@ -738,11 +790,9 @@ private:
 	bool								fAllowTextRelocs;
 	bool								fWarnTextRelocs;
 	bool								fKextsUseStubs;
-	bool								fUsingLazyDylibLinking;
 	bool								fEncryptable;
 	bool								fEncryptableForceOn;
 	bool								fEncryptableForceOff;
-	bool								fOrderData;
 	bool								fMarkDeadStrippableDylib;
 	bool								fMakeCompressedDyldInfo;
 	bool								fMakeCompressedDyldInfoForceOff;
@@ -750,7 +800,10 @@ private:
 	bool								fNoEHLabels;
 	bool								fAllowCpuSubtypeMismatches;
 	bool								fEnforceDylibSubtypesMatch;
+	bool								fAllowCpuSubtypeMismatchesForceOn;
+	bool								fAllowCpuSubtypeMismatchesForceOff;
 	bool								fWarnOnSwiftABIVersionMismatches;
+	bool								fWarnOnClassROSigningMismatches;
 	bool								fUseSimplifiedDylibReExports;
 	bool								fObjCABIVersion2Override;
 	bool								fObjCABIVersion1Override;
@@ -766,6 +819,7 @@ private:
 	bool								fWhyLoad;
 	bool								fRootSafe;
 	bool								fSetuidSafe;
+	bool								fSearchInSparseFrameworks;
 	bool								fImplicitlyLinkPublicDylibs;
 	bool								fAddCompactUnwindEncoding;
 	bool								fWarnCompactUnwind;
@@ -773,7 +827,6 @@ private:
 	bool								fAutoOrderInitializers;
 	bool								fOptimizeZeroFill;
 	bool								fMergeZeroFill;
-	bool								fLogObjectFiles;
 	bool								fLogAllFiles;
 	bool								fTraceDylibs;
 	bool								fTraceIndirectDylibs;
@@ -782,9 +835,6 @@ private:
 	bool								fOutputSlidable;
 	bool								fWarnWeakExports;
 	bool								fNoWeakExports;
-	bool								fObjcGcCompaction;
-	bool								fObjCGc;
-	bool								fObjCGcOnly;
 	bool								fDemangle;
 	bool								fTLVSupport;
 	bool								fVersionLoadCommand;
@@ -824,6 +874,10 @@ private:
 	bool								fUseDataConstSegment;
 	bool								fUseDataConstSegmentForceOn;
 	bool								fUseDataConstSegmentForceOff;
+	bool								fConstSelectorRefs;
+	bool								fConstSelectorRefsForceOn;
+	bool								fConstSelectorRefsForceOff;
+	bool								fConstClassRefs;
 	bool								fUseTextExecSegment;
 	bool								fBundleBitcode;
 	bool								fHideSymbols;
@@ -833,14 +887,23 @@ private:
 	bool								fVerboseDeDupe;
 	bool								fMakeInitializersIntoOffsets;
 	bool								fUseLinkedListBinding;
+	bool								fMakeChainedFixupsForceOn;
+	bool								fMakeChainedFixupsForceOff;
 	bool								fMakeChainedFixups;
 	bool								fMakeChainedFixupsSection;
+	bool							    fMakeRebaseSection;
+	bool								fChainedFixupsSectionUseVMOffsets = false;
+	bool								fFixupChainsStealPointers		= false;
 #if SUPPORT_ARCH_arm64e
-	bool								fUseAuthenticatedStubs = false;
-	bool								fSupportsAuthenticatedPointers = false;
+	bool								fUseAuthenticatedStubs 			= false;
+	bool								fSupportsAuthenticatedPointers 	= false;
+	bool								fUseAuthDataSegment				= false;
+	bool								fUseAuthDataSegmentForceOff		= false;
 #endif
+	bool								fSupportPackingText 			= false;
 	bool								fNoLazyBinding;
 	bool								fDebugVariant;
+	bool								fKernel							= false;
 	const char*							fReverseMapPath;
 	std::string							fReverseMapTempPath;
 	bool								fLTOCodegenOnly;
@@ -849,12 +912,28 @@ private:
 	bool								fAllowWeakImports;
 	Treatment							fInitializersTreatment;
 	bool								fZeroModTimeInDebugMap;
+	bool								fReproducible = false;
 	BitcodeMode							fBitcodeKind;
 	DebugInfoStripping					fDebugInfoStripping;
 	const char*							fTraceOutputFile;
 	ld::VersionSet						fPlatforms;
 	bool								fPlatfromVersionCmdFound;
 	bool								fInternalSDK;
+	bool								fWarnUnusedDylibs;
+	bool								fWarnUnusedDylibsForceOn;
+	bool								fWarnUnusedDylibsForceOff;
+	bool								fAdHocSign;
+	bool								fAdHocSignForceOn;
+	bool								fAdHocSignForceOff;
+	bool								fPlatformMismatchesAreWarning;
+	bool								fForceObjCRelativeMethodListsOn;
+	bool								fForceObjCRelativeMethodListsOff;
+	bool								fUseObjCRelativeMethodLists;
+	bool								fObjcSmallStubs;
+	bool								fRunHugePass;
+	bool								fForceLdClassic;
+	bool								fLdPrimeFallback;
+	OptimizationLevel   fOptLevel;
 	std::vector<AliasPair>				fAliases;
 	std::vector<const char*>			fInitialUndefines;
 	NameSet								fAllowedUndefined;
@@ -880,6 +959,7 @@ private:
 	std::vector<SymbolsMove>			fSymbolsMovesData;
 	std::vector<SymbolsMove>			fSymbolsMovesCode;
 	std::vector<SymbolsMove>			fSymbolsMovesAXMethodLists;
+	std::vector<const char*>			fImageSuffixes;
 	bool								fSaveTempFiles;
     mutable Snapshot					fLinkSnapshot;
     bool								fSnapshotRequested;

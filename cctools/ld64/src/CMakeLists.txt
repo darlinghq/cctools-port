@@ -6,9 +6,9 @@ endif()
 
 add_definitions(-DHAVE_BCMP=1  -DHAVE_BCOPY=1  )
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-everything")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-everything -fblocks")
 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fblocks -std=c++11 -Wno-long-long -Wno-import -Wno-format -Wno-deprecated -Wno-unused-variable -Wno-unused-private-field -Wno-unused-function -Wno-invalid-offsetof -Wno-int-conversion -Wno-char-subscripts -Wno-shift-negative-value")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fblocks -std=c++20 -Wno-long-long -Wno-import -Wno-format -Wno-deprecated -Wno-unused-variable -Wno-unused-private-field -Wno-unused-function -Wno-invalid-offsetof -Wno-int-conversion -Wno-char-subscripts -Wno-shift-negative-value")
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT CMAKE_CXX_COMPILER_VERSION VERSION_LESS "18")
 	# ld64 relies on the variable length array extension on purpose (stack buffers)
@@ -19,7 +19,11 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../include/foreign)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/ld)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/ld/parsers)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/ld/passes)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/mach_o)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd)
+# serial replacement for libdispatch, ahead of any system copy
+include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/3rd/dispatch_serial)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd/BlocksRuntime)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/3rd/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/abstraction)
@@ -65,6 +69,7 @@ set(ld64_sources
 	./ld/parsers/macho_relocatable_file.cpp
 	./ld/parsers/macho_dylib_file.cpp
 	./ld/parsers/textstub_dylib_file.cpp
+	ld/parsers/generic_dylib_file.cpp
 	./ld/parsers/archive_file.cpp
 	./ld/Options.cpp
 	./ld/Resolver.cpp
@@ -85,7 +90,18 @@ set(ld64_sources
 	./ld/passes/huge.cpp
 	./ld/passes/bitcode_bundle.cpp
 	./ld/passes/objc.cpp
+	ld/passes/objc_constants.cpp
+	ld/passes/objc_stubs.cpp
 	ld/PlatformSupport.cpp
+	ld/FatFile.cpp
+	ld/Mangling.cpp
+	ld/ResponseFiles.cpp
+	ld/libcodedirectory.c
+	mach_o/Error.cpp
+	mach_o/ExportsTrie.cpp
+	3rd/sha1.c
+	3rd/sha256.c
+	3rd/reallocf.c
 	./3rd/md5.c
 	./3rd/strlcat.c
 	./3rd/BlocksRuntime/runtime.c
