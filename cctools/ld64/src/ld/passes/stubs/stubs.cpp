@@ -181,6 +181,16 @@ const ld::Atom* Pass::stubableFixup(const ld::Fixup* fixup, ld::Internal& state)
 							break;
 					}
 				}
+				// An absolute branch to a dylib function must reach a local stub.
+				if ( (_architecture == CPU_TYPE_POWERPC) && (target != NULL)
+					&& (target->definition() == ld::Atom::definitionProxy) ) {
+					for (const ld::Fixup* f = fixup; ; ++f) {
+						if ( f->kind == ld::Fixup::kindStorePPCBranch24Absolute )
+							return target;
+						if ( f->lastInCluster() )
+							break;
+					}
+				}
 				if ( (target != NULL) && (target->contentType() == ld::Atom::typeResolver) )
 					return target;
 				break;

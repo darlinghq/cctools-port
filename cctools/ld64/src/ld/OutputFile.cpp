@@ -2284,6 +2284,13 @@ void OutputFile::applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::
 				newInstruction = (instruction & 0xFC000003) | ((uint32_t)delta & 0x03FFFFFC);
 				set32BE(fixUpLocation, newInstruction);
 				break;
+			case ld::Fixup::kindStorePPCBranch24Absolute:
+				delta = accumulator;
+				rangeCheckPPCBranch24(delta, state, atom, fit);
+				instruction = get32BE(fixUpLocation);
+				newInstruction = (instruction & 0xFC000003) | ((uint32_t)delta & 0x03FFFFFC);
+				set32BE(fixUpLocation, newInstruction);
+				break;
 		}
 	}
 	
@@ -5995,13 +6002,26 @@ void OutputFile::addClassicRelocs(ld::Internal& state, ld::Internal::FinalSectio
 				assert(target != NULL);
 				if ( target->definition() == ld::Atom::definitionProxy )
 					throwf("half word text relocs not supported in %s", atom->name());
-				if ( _options.outputSlidable() ) {
+				if ( _options.outputSlidable() && (target->definition() != ld::Atom::definitionAbsolute) ) {
 					if ( inReadOnlySeg )
 						noteTextReloc(atom, target);
-					uint32_t machoSectionIndex = (target->definition() == ld::Atom::definitionAbsolute)
-						? R_ABS : target->machoSection();
-					_localRelocsAtom->addTextReloc(relocAddress, fixupWithTarget->kind,
-						target->finalAddress(), machoSectionIndex);
+					uint32_t machoSectionIndex = target->machoSection();
+					_localRelocsAtom->addTextReloc(relocAddress, fixupWithStore->kind,
+						target->finalAddress() + targetAddend, machoSectionIndex);
+					sect->hasLocalRelocs = true;
+				}
+			}
+			break;
+		case ld::Fixup::kindStorePPCBranch24Absolute:
+			{
+				assert(target != NULL);
+				if ( target->definition() == ld::Atom::definitionProxy )
+					throwf("absolute PPC branch to external symbol %s is not supported", target->name());
+				if ( _options.outputSlidable() && (target->definition() != ld::Atom::definitionAbsolute) ) {
+					if ( inReadOnlySeg )
+						noteTextReloc(atom, target);
+					_localRelocsAtom->addTextReloc(relocAddress, fixupWithStore->kind,
+						target->finalAddress() + targetAddend, target->machoSection());
 					sect->hasLocalRelocs = true;
 				}
 			}
