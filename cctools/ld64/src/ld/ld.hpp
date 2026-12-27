@@ -650,7 +650,7 @@ struct Fixup
 					kindStoreARM64PointerToGOT, kindStoreARM64PCRelToGOT,
 #endif
 					// PowerPC specific store kinds
-					kindStorePPCBranch24, kindStorePPCBranch14,
+					kindStorePPCBranch24, kindStorePPCBranch24Absolute, kindStorePPCBranch14,
 					kindStorePPCPicLow14, kindStorePPCPicLow16, kindStorePPCPicHigh16AddLow,
 					kindStorePPCAbsLow14, kindStorePPCAbsLow16, kindStorePPCAbsHigh16AddLow, kindStorePPCAbsHigh16,
 					// dtrace probes
