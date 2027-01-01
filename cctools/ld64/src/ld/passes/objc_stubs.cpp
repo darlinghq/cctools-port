@@ -102,7 +102,8 @@ Pass::Pass(const Options& opts, ld::Internal& state)
             false
     #endif
             ),
-        _smallStubs(opts.objcSmallStubs())
+        // ld64-port: x86_64 has only one stub form, which always needs the objc_msgSend GOT entry.
+        _smallStubs(_cpuType != CPU_TYPE_X86_64 && opts.objcSmallStubs())
 {
 } 
 
@@ -218,7 +219,7 @@ void ObjcStubAtom::copyRawContent(uint8_t buffer[]) const
     switch ( _cpuType ) {
 #if SUPPORT_ARCH_arm64 || SUPPORT_ARCH_arm64e
         case CPU_TYPE_ARM64:
-            if ( _authStubs ) {
+            if ( _authStubs && !_smallStub ) { // ld64-port: added !_smallStub
                 OSWriteLittleInt32(&buffer[ 0], 0, 0x90000001);  // ADRP  X1, selector@page
                 OSWriteLittleInt32(&buffer[ 4], 0, 0xF9400021);  // LDR   X1, [X1, selector@pageoff]
                 OSWriteLittleInt32(&buffer[ 8], 0, 0x90000011);  // ADRP  X17, msgSegGot@page
