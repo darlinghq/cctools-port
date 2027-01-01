@@ -17,6 +17,8 @@ add_definitions(-U__APPLE__
 	-DHAVE_EXECINFO_H=1
 	# utimens() of libstuff/port.c drops the fraction of the second without this
 	-DHAVE_UTIMENSAT=1
+	# and writeout.c reads the time it passes to utimensat() with clock_gettime()
+	-DHAVE_CLOCK_GETTIME=1
 	-D__DARWIN_UNIX03
 	-U__APPLE__
 	-U_DARWIN_C_SOURCE
