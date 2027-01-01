@@ -13,6 +13,9 @@ add_definitions(-U__APPLE__
 	-D__STDC_LIMIT_MACROS=1
 	-D__STDC_CONSTANT_MACROS=1
 	-DHAVE_EXECINFO_H=1
+	# libtool.c (ranlib) puts the modification time of the archive back after rewriting its table of contents:
+	# with the fraction of the second, or an object written in the same second would look newer than the archive
+	-DHAVE_STAT_ST_MTIM=1
 	-D__DARWIN_UNIX03
 	-U__APPLE__
 	-U_DARWIN_C_SOURCE

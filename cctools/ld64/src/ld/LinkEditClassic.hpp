@@ -911,6 +911,9 @@ void LocalRelocationsAtom<A>::addTextReloc(uint64_t addr, ld::Fixup::Kind kind, 
 #if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 	macho_relocation_info<P> reloc1;
 	macho_relocation_info<P> reloc2;
+	// mach-o/ppc/reloc.h puts the other half in the PAIR address.
+	// Match the assembler's 32-bit arithmetic and all-ones PAIR symbol field.
+	uint32_t ppcTargetAddr = targetAddr;
 	switch ( kind ) {
 		case ld::Fixup::kindStorePPCAbsLow14:
 		case ld::Fixup::kindStorePPCAbsLow16:
@@ -923,8 +926,8 @@ void LocalRelocationsAtom<A>::addTextReloc(uint64_t addr, ld::Fixup::Kind kind, 
 				reloc1.set_r_length(2);
 				reloc1.set_r_extern(false);
 				reloc1.set_r_type(kind==ld::Fixup::kindStorePPCAbsLow16 ? PPC_RELOC_LO16 : PPC_RELOC_LO14);
-				reloc2.set_r_address(targetAddr >> 16);
-				reloc2.set_r_symbolnum(0);
+				reloc2.set_r_address(ppcTargetAddr >> 16);
+				reloc2.set_r_symbolnum(0x00FFFFFF);
 				reloc2.set_r_pcrel(false);
 				reloc2.set_r_length(2);
 				reloc2.set_r_extern(false);
@@ -942,8 +945,8 @@ void LocalRelocationsAtom<A>::addTextReloc(uint64_t addr, ld::Fixup::Kind kind, 
 				reloc1.set_r_length(2);
 				reloc1.set_r_extern(false);
 				reloc1.set_r_type(kind==ld::Fixup::kindStorePPCAbsHigh16AddLow ? PPC_RELOC_HA16 : PPC_RELOC_HI16);
-				reloc2.set_r_address(targetAddr & 0xFFFF);
-				reloc2.set_r_symbolnum(0);
+				reloc2.set_r_address(ppcTargetAddr & 0xFFFF);
+				reloc2.set_r_symbolnum(0x00FFFFFF);
 				reloc2.set_r_pcrel(false);
 				reloc2.set_r_length(2);
 				reloc2.set_r_extern(false);
@@ -952,8 +955,19 @@ void LocalRelocationsAtom<A>::addTextReloc(uint64_t addr, ld::Fixup::Kind kind, 
 				_relocs.push_back(reloc2);
 			}
 			break;
-		default:
+		case ld::Fixup::kindStorePPCBranch24Absolute:
+			if ( _options.outputSlidable() ) {
+				reloc1.set_r_address(addr);
+				reloc1.set_r_symbolnum(symNum);
+				reloc1.set_r_pcrel(false);
+				reloc1.set_r_length(2);
+				reloc1.set_r_extern(false);
+				reloc1.set_r_type(PPC_RELOC_BR24);
+				_relocs.push_back(reloc1);
+			}
 			break;
+		default:
+			throwf("unsupported local text relocation kind %d", kind);
 	}
 #endif // SUPPORT_ARCH_ppc
 }

@@ -7555,25 +7555,26 @@ bool Section<A>::addRelocFixup_powerpc(class Parser<A>& parser,
 				if ( (displacement & 0x02000000) != 0 )
 					displacement |= 0xFC000000;
 				if ( reloc->r_extern() ) {
-					target.addend = srcAddr + displacement;
+					target.addend = reloc->r_pcrel() ? srcAddr + displacement : displacement;
 				}
 				else {
-					dstAddr = srcAddr + displacement;
+					dstAddr = reloc->r_pcrel() ? srcAddr + displacement : displacement;
 					parser.findTargetFromAddressAndSectionNum(dstAddr, reloc->r_symbolnum(), target);
 				}
 				// special case "calls" for dtrace
-				if ( (target.name != NULL) && (strncmp(target.name, "___dtrace_probe$", 16) == 0) ) {
+				if ( reloc->r_pcrel() && (target.name != NULL) && (strncmp(target.name, "___dtrace_probe$", 16) == 0) ) {
 					parser.addFixup(src, ld::Fixup::k1of1,
 						ld::Fixup::kindStorePPCDtraceCallSiteNop, false, target.name);
 					parser.addDtraceExtraInfos(src, &target.name[16]);
 				}
-				else if ( (target.name != NULL) && (strncmp(target.name, "___dtrace_isenabled$", 20) == 0) ) {
+				else if ( reloc->r_pcrel() && (target.name != NULL) && (strncmp(target.name, "___dtrace_isenabled$", 20) == 0) ) {
 					parser.addFixup(src, ld::Fixup::k1of1,
 						ld::Fixup::kindStorePPCDtraceIsEnableSiteClear, false, target.name);
 					parser.addDtraceExtraInfos(src, &target.name[20]);
 				}
 				else {
-					parser.addFixups(src, ld::Fixup::kindStorePPCBranch24, target);
+					parser.addFixups(src, reloc->r_pcrel() ? ld::Fixup::kindStorePPCBranch24
+						: ld::Fixup::kindStorePPCBranch24Absolute, target);
 				}
 				break;
 			case PPC_RELOC_BR14:
@@ -7750,8 +7751,10 @@ bool Section<A>::addRelocFixup_powerpc(class Parser<A>& parser,
 				if ( (displacement & 0x02000000) != 0 )
 					displacement |= 0xFC000000;
 				target.atom = parser.findAtomByAddress(sreloc->r_value());
-				target.addend = (uint64_t)(srcAddr + displacement) - (uint64_t)target.atom->_objAddress;
-				parser.addFixups(src, ld::Fixup::kindStorePPCBranch24, target);
+				target.addend = (uint64_t)(sreloc->r_pcrel() ? srcAddr + displacement : displacement)
+					- (uint64_t)target.atom->_objAddress;
+				parser.addFixups(src, sreloc->r_pcrel() ? ld::Fixup::kindStorePPCBranch24
+					: ld::Fixup::kindStorePPCBranch24Absolute, target);
 				break;
 			case PPC_RELOC_LO16_SECTDIFF:
 				if ( ! nextRelocIsPair )
