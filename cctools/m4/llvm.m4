@@ -14,12 +14,32 @@ AC_DEFUN([CHECK_LLVM],
       if test "x$LLVM_CONFIG" = "xno"; then
           AC_PATH_PROGS(LLVM_CONFIG,
               [llvm-config                                              \
-               llvm-config-9.0 llvm-config-8.0                          \
-               llvm-config-7.0 llvm-config-6.0                          \
-               llvm-config-5.0 llvm-config-4.0                          \
+               llvm-config-24.0 llvm-config-24                          \
+               llvm-config-23.0 llvm-config-23                          \
+               llvm-config-22.0 llvm-config-22                          \
+               llvm-config-21.0 llvm-config-21                          \
+               llvm-config-20.0 llvm-config-20                          \
+               llvm-config-19.0 llvm-config-19                          \
+               llvm-config-18.0 llvm-config-18                          \
+               llvm-config-17.0 llvm-config-17                          \
+               llvm-config-16.0 llvm-config-16                          \
+               llvm-config-15.0 llvm-config-15                          \
+               llvm-config-14.0 llvm-config-14                          \
+               llvm-config-13.0 llvm-config-13                          \
+               llvm-config-12.0 llvm-config-12                          \
+               llvm-config-11.0 llvm-config-11                          \
+               llvm-config-10.0 llvm-config-10                          \
+               llvm-config-9.0 llvm-config-9                            \
+               llvm-config-8.0 llvm-config-8                            \
+               llvm-config-7.0 llvm-config-7                            \
+               llvm-config-6.0 llvm-config-5.0 llvm-config-4.0          \
                llvm-config-3.9 llvm-config-3.8 llvm-config-3.7          \
                llvm-config-3.6 llvm-config-3.5 llvm-config-3.4          \
                llvm-config-3.3 llvm-config-3.2 llvm-config-3.1          \
+               llvm-config170 llvm-config160                            \
+               llvm-config150 llvm-config140                            \
+               llvm-config130 llvm-config120                            \
+               llvm-config110 llvm-config100                            \
                llvm-config90 llvm-config80                              \
                llvm-config70 llvm-config60                              \
                llvm-config50 llvm-config40                              \
@@ -37,23 +57,41 @@ AC_DEFUN([CHECK_LLVM],
         LDFLAGS="$LDFLAGS -L${LLVM_LIB_DIR}"
 
         AC_CHECK_LIB([LTO],[lto_get_version], [
-          LTO_LIB="-L${LLVM_LIB_DIR} -lLTO"
-          if test "x$rpathlink" = "xyes"; then
-            LTO_RPATH="-Wl,-rpath,$LLVM_LIB_DIR,--enable-new-dtags"
-          fi
-          if test "x$isdarwin" = "xyes"; then
-            LTO_RPATH="-Wl,-rpath,$LLVM_LIB_DIR"
-          fi
-          LTO_DEF=-DLTO_SUPPORT
+
           # DO NOT include the LLVM include dir directly,
           # it may cause the build to fail.
-          cp -f $LLVM_INCLUDE_DIR/llvm-c/lto.h `dirname ${0}`/include/llvm-c
-          if test -e $LLVM_INCLUDE_DIR/llvm-c/ExternC.h; then
-            cp -f $LLVM_INCLUDE_DIR/llvm-c/ExternC.h `dirname ${0}`/include/llvm-c
+
+          if test -e $LLVM_INCLUDE_DIR/llvm-c/lto.h; then
+            cp -f $LLVM_INCLUDE_DIR/llvm-c/lto.h `dirname ${0}`/include/llvm-c
+
+            if test -e $LLVM_INCLUDE_DIR/llvm-c/ExternC.h; then
+              cp -f $LLVM_INCLUDE_DIR/llvm-c/ExternC.h `dirname ${0}`/include/llvm-c
+            fi
+
+            if test -e $LLVM_INCLUDE_DIR/llvm-c/Visibility.h; then
+              cp -f $LLVM_INCLUDE_DIR/llvm-c/Visibility.h `dirname ${0}`/include/llvm-c
+              mkdir -p `dirname ${0}`/include/llvm/Config
+              cp -f $LLVM_INCLUDE_DIR/llvm/Config/llvm-config.h `dirname ${0}`/include/llvm/Config
+            fi
+
+            LTO_DEF=-DLTO_SUPPORT
+            LTO_LIB="-L${LLVM_LIB_DIR} -lLTO"
+
+            if test "x$rpathlink" = "xyes"; then
+              LTO_RPATH="-Wl,-rpath,$LLVM_LIB_DIR,--enable-new-dtags"
+            fi
+
+            if test "x$isdarwin" = "xyes"; then
+              LTO_RPATH="-Wl,-rpath,$LLVM_LIB_DIR"
+            fi
+          else
+            AC_MSG_WARN([<llvm-c/lto.h> header file not found, disabling LTO support])
           fi
+
           AC_SUBST([LTO_DEF])
           AC_SUBST([LTO_RPATH])
           AC_SUBST([LTO_LIB])
+
         ])
 
         LDFLAGS=$ORIGLDFLAGS

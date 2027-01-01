@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <mutex> // ld64-port
 #include <mach-o/loader.h>
+#include <string_view>
 
 #include <vector>
 
@@ -138,6 +139,7 @@ private:
 	uint8_t*					copyDyldEnvLoadCommand(uint8_t* p, const char* env) const;
 	uint8_t*					copyLinkerOptionsLoadCommand(uint8_t* p, const std::vector<const char*>&) const;
 	uint8_t*					copyOptimizationHintsLoadCommand(uint8_t* p) const;
+	uint8_t*					copyCodeSignatureLoadCommand(uint8_t* p) const;
 
 	uint32_t					sectionFlags(ld::Internal::FinalSection* sect) const;
 	bool						sectionTakesNoDiskSpace(ld::Internal::FinalSection* sect) const;
@@ -167,6 +169,7 @@ private:
 	bool						_hasOptimizationHints;
 	bool						_hasExportsTrieLoadCommand;
 	bool						_hasChainedFixupsLoadCommand;
+	bool						_hasCodeSignature;
 	bool						_simulatorSupportDylib;
 	ld::VersionSet			 	_platforms;
 	uint32_t					_dylibLoadCommmandsCount;
@@ -202,19 +205,20 @@ HeaderAndLoadCommandsAtom<A>::HeaderAndLoadCommandsAtom(const Options& opts, ld:
 		_toolsVersions(state.toolsVersions)
 {
 	bzero(_uuid, 16);
-	_hasDyldInfoLoadCommand = opts.makeCompressedDyldInfo();
+	_hasDyldInfoLoadCommand = opts.makeCompressedDyldInfo() || state.cantUseChainedFixups;
 	_hasDyldLoadCommand = ((opts.outputKind() == Options::kDynamicExecutable) || (_options.outputKind() == Options::kDyld));
 	_hasDylibIDLoadCommand = (opts.outputKind() == Options::kDynamicLibrary);
 	_hasThreadLoadCommand = _options.needsThreadLoadCommand();
 	_hasEntryPointLoadCommand = _options.needsEntryPointLoadCommand();
 	_hasEncryptionLoadCommand = opts.makeEncryptable();
-	_hasSplitSegInfoLoadCommand = opts.sharedRegionEligible();
+	_hasSplitSegInfoLoadCommand = opts.sharedRegionEligible() || opts.emitSharedRegionMarker();
 	_hasRoutinesLoadCommand = (opts.initFunctionName() != NULL) && (state.entryPoint != NULL);
 	_hasSymbolTableLoadCommand = true;
 	_hasUUIDLoadCommand = (opts.UUIDMode() != Options::kUUIDNone);
 	_hasOptimizationHints = (_state.someObjectHasOptimizationHints && (opts.outputKind() == Options::kObjectFile));
-	_hasExportsTrieLoadCommand = opts.makeChainedFixups() && opts.dyldLoadsOutput();
-	_hasChainedFixupsLoadCommand = opts.makeChainedFixups() && opts.dyldLoadsOutput();
+	_hasExportsTrieLoadCommand = opts.makeChainedFixups() && !state.cantUseChainedFixups && opts.dyldLoadsOutput();
+	_hasCodeSignature = opts.adHocSign();
+	_hasChainedFixupsLoadCommand = opts.makeChainedFixups() && !state.cantUseChainedFixups && opts.dyldOrKernelLoadsOutput() && opts.outputSlidable();
 
 	switch ( opts.outputKind() ) {
 		case Options::kDynamicExecutable:
@@ -229,24 +233,29 @@ HeaderAndLoadCommandsAtom<A>::HeaderAndLoadCommandsAtom(const Options& opts, ld:
 				_hasUUIDLoadCommand = false;
 			_hasDynamicSymbolTableLoadCommand = false;
 			for (std::vector<ld::Internal::FinalSection*>::iterator it = _state.sections.begin(); it != _state.sections.end(); ++it) {
-				if ( (*it)->type() == ld::Section::typeNonLazyPointer ) {
+				if ( ((*it)->type() == ld::Section::typeNonLazyPointer) || ((*it)->type() == ld::Section::typeTLVPointers) ) {
 					_hasDynamicSymbolTableLoadCommand = true;
 					break;
 				}
 			}
 			for (const char* frameworkName : _state.unprocessedLinkerOptionFrameworks) {
-				std::vector<const char*>* lo = new std::vector<const char*>();
-				lo->push_back("-framework");
-				lo->push_back(frameworkName);
-				_linkerOptions.push_back(*lo);
+				std::vector<const char*> lo;
+				if ( _state.linkerOptionNeededFrameworks.count(frameworkName) )
+					lo.push_back("-needed_framework");
+				else
+					lo.push_back("-framework");
+				lo.push_back(frameworkName);
+				_linkerOptions.push_back(std::move(lo));
 			};
 			for (const char* libName : _state.unprocessedLinkerOptionLibraries) {
-				std::vector<const char*>* lo = new std::vector<const char*>();
-				char * s = new char[strlen(libName)+3];
-				strcpy(s, "-l");
+				std::vector<const char*> lo;
+				const std::string_view option = _state.linkerOptionNeededLibraries.count(libName) ? "-needed-l" : "-l";
+
+				char * s = new char[strlen(libName)+option.size()+1];
+				strcpy(s, option.data());
 				strcat(s, libName);
-				lo->push_back(s);
-				_linkerOptions.push_back(*lo);
+				lo.push_back(s);
+				_linkerOptions.push_back(std::move(lo));
 			};
 			break;
 		case Options::kStaticExecutable:
@@ -356,6 +365,8 @@ unsigned int HeaderAndLoadCommandsAtom<A>::segmentCount() const
 			if ( (*it)->type() == ld::Section::typeLinkEdit )
 				continue; // for -preload, don't put hidden __LINKEDIT segment into output
 		}
+		if ( (*it)->type() == ld::Section::typeAbsoluteSymbols )
+			continue; // don't put __DATA into output, if it's only 'section' is absolute symbols
 		if ( strcmp(lastSegName, (*it)->segmentName()) != 0 ) {
 			lastSegName = (*it)->segmentName();
 			++count;
@@ -522,7 +533,10 @@ uint64_t HeaderAndLoadCommandsAtom<A>::size() const
 	
 	if ( _hasOptimizationHints )
 		sz += sizeof(macho_linkedit_data_command<P>);
-		
+
+	if ( _hasCodeSignature )
+		sz += sizeof(macho_linkedit_data_command<P>);
+
 	return sz;
 }
 
@@ -607,6 +621,9 @@ uint32_t HeaderAndLoadCommandsAtom<A>::commandsCount() const
 	if ( _hasOptimizationHints )
 		++count;
 		
+	if ( _hasCodeSignature )
+		++count;
+
 	return count;
 }
 
@@ -661,10 +678,9 @@ uint32_t HeaderAndLoadCommandsAtom<A>::flags() const
 				case Options::kFlatNameSpace:
 					break;
 				case Options::kForceFlatNameSpace:
-					bits |= MH_FORCE_FLAT;
 					break;
 			}
-			if ( _state.hasWeakExternalSymbols || _writer.overridesWeakExternalSymbols )
+			if ( _state.hasWeakExternalSymbols || _writer.overridesWeakExternalSymbols || _writer.reExportsWeakDefSymbols )
 				bits |= MH_WEAK_DEFINES;
 			if ( _writer.usesWeakExternalSymbols || _state.hasWeakExternalSymbols )
 				bits |= MH_BINDS_TO_WEAK;
@@ -685,6 +701,8 @@ uint32_t HeaderAndLoadCommandsAtom<A>::flags() const
 				bits |= MH_APP_EXTENSION_SAFE;
 			if (_options.isSimulatorSupportDylib())
 				bits |= MH_SIM_SUPPORT;
+			if ( _options.implicitPageZero() )
+				bits |= MH_IMPLICIT_PAGEZERO;
 		}
 		if ( _options.hasExecutableStack() )
 			bits |= MH_ALLOW_STACK_EXECUTION;
@@ -692,20 +710,31 @@ uint32_t HeaderAndLoadCommandsAtom<A>::flags() const
 	return bits;
 }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <> uint32_t HeaderAndLoadCommandsAtom<ppc>::magic() const		{ return MH_MAGIC; }
 template <> uint32_t HeaderAndLoadCommandsAtom<ppc64>::magic() const		{ return MH_MAGIC_64; }
+#endif // SUPPORT_ARCH_ppc
 template <> uint32_t HeaderAndLoadCommandsAtom<x86>::magic() const		{ return MH_MAGIC; }
 template <> uint32_t HeaderAndLoadCommandsAtom<x86_64>::magic() const	{ return MH_MAGIC_64; }
 template <> uint32_t HeaderAndLoadCommandsAtom<arm>::magic() const		{ return MH_MAGIC; }
 template <> uint32_t HeaderAndLoadCommandsAtom<arm64>::magic() const		{ return MH_MAGIC_64; }
+#if SUPPORT_ARCH_arm64_32
+template <> uint32_t HeaderAndLoadCommandsAtom<arm64_32>::magic() const		{ return MH_MAGIC; }
+#endif
+template <> uint32_t HeaderAndLoadCommandsAtom<riscv32>::magic() const	{ return MH_MAGIC; }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <> uint32_t HeaderAndLoadCommandsAtom<ppc>::cpuType() const	{ return CPU_TYPE_POWERPC; }
 template <> uint32_t HeaderAndLoadCommandsAtom<ppc64>::cpuType() const	{ return CPU_TYPE_POWERPC64; }
+#endif // SUPPORT_ARCH_ppc
 template <> uint32_t HeaderAndLoadCommandsAtom<x86>::cpuType() const	{ return CPU_TYPE_I386; }
 template <> uint32_t HeaderAndLoadCommandsAtom<x86_64>::cpuType() const	{ return CPU_TYPE_X86_64; }
 template <> uint32_t HeaderAndLoadCommandsAtom<arm>::cpuType() const	{ return CPU_TYPE_ARM; }
 template <> uint32_t HeaderAndLoadCommandsAtom<arm64>::cpuType() const	{ return CPU_TYPE_ARM64; }
-
+#if SUPPORT_ARCH_arm64_32
+template <> uint32_t HeaderAndLoadCommandsAtom<arm64_32>::cpuType() const	{ return CPU_TYPE_ARM64_32; }
+#endif
+template <> uint32_t HeaderAndLoadCommandsAtom<riscv32>::cpuType() const { return CPU_TYPE_RISCV32; }
 
 template <>
 uint32_t HeaderAndLoadCommandsAtom<x86>::cpuSubType() const
@@ -713,6 +742,7 @@ uint32_t HeaderAndLoadCommandsAtom<x86>::cpuSubType() const
 	return CPU_SUBTYPE_I386_ALL;
 }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <>
 uint32_t HeaderAndLoadCommandsAtom<ppc>::cpuSubType() const
 {
@@ -727,6 +757,7 @@ uint32_t HeaderAndLoadCommandsAtom<ppc64>::cpuSubType() const
 	else
 		return CPU_SUBTYPE_POWERPC_ALL;
 }
+#endif // SUPPORT_ARCH_ppc
 
 template <>
 uint32_t HeaderAndLoadCommandsAtom<x86_64>::cpuSubType() const
@@ -749,6 +780,19 @@ uint32_t HeaderAndLoadCommandsAtom<arm64>::cpuSubType() const
 	return _state.cpuSubType;
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+uint32_t HeaderAndLoadCommandsAtom<arm64_32>::cpuSubType() const
+{
+	return CPU_SUBTYPE_ARM64_32_V8;
+}
+#endif
+
+template <>
+uint32_t HeaderAndLoadCommandsAtom<riscv32>::cpuSubType() const
+{
+	return _state.cpuSubType;
+}
 
 
 template <typename A>
@@ -841,6 +885,7 @@ uint32_t HeaderAndLoadCommandsAtom<A>::sectionFlags(ld::Internal::FinalSection* 
 			else
 				return S_REGULAR;
 		case ld::Section::typeCode:
+		case ld::Section::typeStubObjC:
 			bits = S_REGULAR | S_ATTR_SOME_INSTRUCTIONS | S_ATTR_PURE_INSTRUCTIONS;
 			if ( sect->hasLocalRelocs && ! _writer.pieDisabled )
 				bits |= S_ATTR_LOC_RELOC;
@@ -895,9 +940,11 @@ uint32_t HeaderAndLoadCommandsAtom<A>::sectionFlags(ld::Internal::FinalSection* 
 			return S_REGULAR;
 		case ld::Section::typeThreadStarts:
 		case ld::Section::typeChainStarts:
+		case ld::Section::typeRebaseRLE:
 			return S_REGULAR;
 		case ld::Section::typeObjCClassRefs:
 		case ld::Section::typeObjC2CategoryList:
+		case ld::Section::typeObjC2ClassList:
 			return S_REGULAR | S_ATTR_NO_DEAD_STRIP;
 		case ld::Section::typeZeroFill:
 			if ( _options.optimizeZeroFill() )
@@ -917,9 +964,13 @@ uint32_t HeaderAndLoadCommandsAtom<A>::sectionFlags(ld::Internal::FinalSection* 
 			else
 				return S_SYMBOL_STUBS | S_ATTR_SOME_INSTRUCTIONS | S_ATTR_PURE_INSTRUCTIONS;
 		case ld::Section::typeNonLazyPointer:
-			if ( _options.outputKind() == Options::kKextBundle  )
+			if ( _options.outputKind() == Options::kKextBundle  ) {
+#if SUPPORT_ARCH_arm64e
+				if ( _options.useAuthenticatedStubs() )
+					return S_NON_LAZY_SYMBOL_POINTERS;
+#endif
 				return S_REGULAR;
-			else if ( (_options.outputKind() == Options::kStaticExecutable) && _options.positionIndependentExecutable() )
+			} else if ( (_options.outputKind() == Options::kStaticExecutable) && _options.positionIndependentExecutable() )
 				return S_REGULAR;
 			else
 				return S_NON_LAZY_SYMBOL_POINTERS;
@@ -957,6 +1008,8 @@ uint32_t HeaderAndLoadCommandsAtom<A>::sectionFlags(ld::Internal::FinalSection* 
 			return S_REGULAR;
 		case ld::Section::typeLastSection:
 			assert(0 && "typeLastSection should not make it to final linked image");
+		case ld::Section::typeLastContentSection:
+			assert(0 && "typeLastContentSection should not make it to final linked image");
 			return S_REGULAR;
 		case ld::Section::typeDebug:
 			return S_REGULAR | S_ATTR_DEBUG;
@@ -964,6 +1017,8 @@ uint32_t HeaderAndLoadCommandsAtom<A>::sectionFlags(ld::Internal::FinalSection* 
 			return S_REGULAR;
 		case ld::Section::typeInitOffsets:
 			return S_INIT_FUNC_OFFSETS;
+		case ld::Section::typeInterposing:
+			return S_INTERPOSING;
 	}
 	return S_REGULAR;
 }
@@ -979,6 +1034,7 @@ bool HeaderAndLoadCommandsAtom<A>::sectionTakesNoDiskSpace(ld::Internal::FinalSe
 		case ld::Section::typeAbsoluteSymbols:
 		case ld::Section::typeTentativeDefs:
 		case ld::Section::typeLastSection:
+		case ld::Section::typeLastContentSection:
 			return true;
 		default:
 			break;
@@ -1001,6 +1057,8 @@ uint8_t* HeaderAndLoadCommandsAtom<A>::copySegmentLoadCommands(uint8_t* p, uint8
 			if ( (*it)->type() == ld::Section::typeLinkEdit )
 				continue; // for -preload, don't put hidden __LINKEDIT segment into output
 		}
+		if ( (*it)->type() == ld::Section::typeAbsoluteSymbols )
+			continue; // don't put __DATA into output, if it's only 'section' is absolute symbols
 		if ( strcmp(lastSegName, sect->segmentName()) != 0 ) {
 			SegInfo si(sect->segmentName(), _options);
 			segs.push_back(si);
@@ -1181,6 +1239,7 @@ template <typename A>
 uint8_t* HeaderAndLoadCommandsAtom<A>::copyChainedFixupsLoadCommand(uint8_t* p) const
 {
 	// build LC_DYLD_CHAINED_FIXUPS command
+	assert(_writer.chainInfoSection != nullptr);
 	linkedit_data_command*  cmd = (linkedit_data_command*)p;
 
 	cmd->cmd 		= LC_DYLD_CHAINED_FIXUPS;
@@ -1277,10 +1336,11 @@ template <typename A>
 {
 	macho_build_version_command<P>* cmd = (macho_build_version_command<P>*)p;
 
-	// temp hack until iOSMac SDK version plumbed through
-	if (platform == ld::Platform::iOSMac)
+	// If we are on iOSMac and see a pre-13.0 SDK version it means we are using an old clang driver and should set the version
+	// to 13.0
+	if (platform == ld::Platform::iOSMac && sdkVersion < 0x000D0000) {
 		sdkVersion = 0x000D0000;
-
+	}
 	cmd->set_cmd(LC_BUILD_VERSION);
 	cmd->set_cmdsize(alignedSize(sizeof(macho_build_version_command<P>) + sizeof(macho_build_tool_version<P>)*_toolsVersions.size()));
 	cmd->set_platform((uint32_t)platform);
@@ -1308,6 +1368,7 @@ uint8_t* HeaderAndLoadCommandsAtom<A>::copySourceVersionLoadCommand(uint8_t* p) 
 	return p + sizeof(macho_source_version_command<P>);
 }
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 template <>
 uint32_t HeaderAndLoadCommandsAtom<ppc>::threadLoadCommandSize() const
 {
@@ -1352,6 +1413,7 @@ uint8_t* HeaderAndLoadCommandsAtom<ppc64>::copyThreadsLoadCommand(uint8_t* p) co
 		cmd->set_thread_register(3, _options.customStackAddr());	// r1
 	return p + threadLoadCommandSize();
 }
+#endif // SUPPORT_ARCH_ppc
 
 template <>
 uint32_t HeaderAndLoadCommandsAtom<x86>::threadLoadCommandSize() const
@@ -1421,7 +1483,6 @@ uint8_t* HeaderAndLoadCommandsAtom<arm>::copyThreadsLoadCommand(uint8_t* p) cons
 	return p + threadLoadCommandSize();
 }
 
-
 template <>
 uint32_t HeaderAndLoadCommandsAtom<arm64>::threadLoadCommandSize() const
 {
@@ -1444,6 +1505,53 @@ uint8_t* HeaderAndLoadCommandsAtom<arm64>::copyThreadsLoadCommand(uint8_t* p) co
 	return p + threadLoadCommandSize();
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+uint32_t HeaderAndLoadCommandsAtom<arm64_32>::threadLoadCommandSize() const
+{
+	return this->alignedSize(16 + 34 * 8); // base size + ARM_EXCEPTION_STATE64_COUNT * 4
+}
+
+template <>
+uint8_t* HeaderAndLoadCommandsAtom<arm64_32>::copyThreadsLoadCommand(uint8_t* p) const
+{
+	assert(_state.entryPoint != NULL);
+	pint_t start = _state.entryPoint->finalAddress(); 
+	macho_thread_command<P>* cmd = (macho_thread_command<P>*)p;
+	cmd->set_cmd(LC_UNIXTHREAD);
+	cmd->set_cmdsize(threadLoadCommandSize());
+	cmd->set_flavor(6);	 // ARM_THREAD_STATE64
+	cmd->set_count(68);	 // ARM_EXCEPTION_STATE64_COUNT
+	cmd->set_thread_register(64, start);		// pc
+	if ( _options.hasCustomStack() )
+		cmd->set_thread_register(62, _options.customStackAddr());	// sp
+	return p + threadLoadCommandSize();
+}
+#endif
+
+
+template <>
+uint32_t HeaderAndLoadCommandsAtom<riscv32>::threadLoadCommandSize() const
+{
+	return this->alignedSize(16 + 16*4);	// base size + i386_THREAD_STATE_COUNT * 4
+}
+
+template <>
+uint8_t* HeaderAndLoadCommandsAtom<riscv32>::copyThreadsLoadCommand(uint8_t* p) const
+{
+	// FIXME: need thread state info for risc-v 32
+	assert(_state.entryPoint != NULL);
+	pint_t start = _state.entryPoint->finalAddress();
+	macho_thread_command<P>* cmd = (macho_thread_command<P>*)p;
+	cmd->set_cmd(LC_UNIXTHREAD);
+	cmd->set_cmdsize(threadLoadCommandSize());
+	cmd->set_flavor(6);	 // ARM_THREAD_STATE64
+	cmd->set_count(68);	 // ARM_EXCEPTION_STATE64_COUNT
+	cmd->set_thread_register(64, start);		// pc
+	if ( _options.hasCustomStack() )
+		cmd->set_thread_register(62, _options.customStackAddr());	// sp
+	return p + threadLoadCommandSize();
+}
 
 template <typename A>
 uint8_t* HeaderAndLoadCommandsAtom<A>::copyEntryPointLoadCommand(uint8_t* p) const
@@ -1500,9 +1608,7 @@ uint8_t* HeaderAndLoadCommandsAtom<A>::copyDylibLoadCommand(uint8_t* p, const ld
 		warning("cannot weak upward link.  Dropping weak for %s", dylib->installPath());
 	if ( weakLink && reExport )
 		warning("cannot weak re-export a dylib.  Dropping weak for %s", dylib->installPath());
-	if ( dylib->willBeLazyLoadedDylib() )
-		cmd->set_cmd(LC_LAZY_LOAD_DYLIB);
-	else if ( reExport )
+	if ( reExport )
 		cmd->set_cmd(LC_REEXPORT_DYLIB);
 	else if ( upward )
 		cmd->set_cmd(LC_LOAD_UPWARD_DYLIB);
@@ -1637,8 +1743,6 @@ uint8_t* HeaderAndLoadCommandsAtom<A>::copyLinkerOptionsLoadCommand(uint8_t* p, 
 	return p + sz;
 }
 
-
-
 template <typename A>
 uint8_t* HeaderAndLoadCommandsAtom<A>::copyOptimizationHintsLoadCommand(uint8_t* p) const
 {
@@ -1647,6 +1751,17 @@ uint8_t* HeaderAndLoadCommandsAtom<A>::copyOptimizationHintsLoadCommand(uint8_t*
 	cmd->set_cmdsize(sizeof(macho_linkedit_data_command<P>));
 	cmd->set_dataoff(_writer.optimizationHintsSection->fileOffset);
 	cmd->set_datasize(_writer.optimizationHintsSection->size);
+	return p + sizeof(macho_linkedit_data_command<P>);
+}
+
+template <typename A>
+uint8_t* HeaderAndLoadCommandsAtom<A>::copyCodeSignatureLoadCommand(uint8_t* p) const
+{
+	macho_linkedit_data_command<P>* cmd = (macho_linkedit_data_command<P>*)p;
+	cmd->set_cmd(LC_CODE_SIGNATURE);
+	cmd->set_cmdsize(sizeof(macho_linkedit_data_command<P>));
+	cmd->set_dataoff(_writer.codeSignatureSection->fileOffset);
+	cmd->set_datasize(_writer.codeSignatureSection->size);
 	return p + sizeof(macho_linkedit_data_command<P>);
 }
 
@@ -1660,6 +1775,14 @@ void HeaderAndLoadCommandsAtom<A>::copyRawContent(uint8_t buffer[]) const
 	mh->set_magic(this->magic());
 	mh->set_cputype(this->cpuType());
 	mh->set_cpusubtype(this->cpuSubType());
+	if (_state.hasArm64eABIVersion) {
+		if ( _options.dyldLoadsOutput() && !_options.platforms().minOS(ld::version2020Fall) ) {
+			// when targeting older OSs (e.g. iOS 13), don't set ABI bits
+		}
+		else {
+			mh->set_cpusubtypeflags(_state.arm64eABIVersion);
+		}
+	}
 	mh->set_filetype(this->fileType());
 	mh->set_ncmds(this->commandsCount());
 	mh->set_sizeofcmds(this->size()-sizeof(macho_header<P>));
@@ -1776,6 +1899,8 @@ void HeaderAndLoadCommandsAtom<A>::copyRawContent(uint8_t buffer[]) const
 	if ( _hasOptimizationHints )
 		p = this->copyOptimizationHintsLoadCommand(p);
  
+	if ( _hasCodeSignature )
+		p = this->copyCodeSignatureLoadCommand(p);
 }
 
 

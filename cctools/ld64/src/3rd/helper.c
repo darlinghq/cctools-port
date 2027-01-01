@@ -1,25 +1,27 @@
 #define VAL(x) #x
 #define STRINGIFY(x) VAL(x)
 
-const char ldVersionString[] = "@(#)PROGRAM:ld  PROJECT:ld64-" STRINGIFY(LD64_VERSION_NUM) "\n";
+const char ld_classicVersionString[] = "@(#)PROGRAM:ld  PROJECT:ld64-" STRINGIFY(LD64_VERSION_NUM) "\n";
 
 #ifndef __APPLE__
 
-#include <unistd.h> 
-#include <mach/mach.h>
-#include <mach/mach_error.h>
+#include <unistd.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/attr.h>
+#include <sys/param.h>
+#include <sys/time.h>
+#include <sys/stat.h>
 #include <errno.h>
-#include <inttypes.h>
+#include <assert.h>
+#include <mach/mach.h>
+#include <mach/mach_error.h>
 #include <mach/mach_time.h>
 #include <mach/mach_host.h>
 #include <mach/host_info.h>
-#include <sys/time.h>
-#include <assert.h>
 
 #if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
 #include <sys/sysctl.h>
@@ -35,6 +37,7 @@ const char ldVersionString[] = "@(#)PROGRAM:ld  PROJECT:ld64-" STRINGIFY(LD64_VE
 
 void __assert_rtn(const char *func, const char *file, int line, const char *msg)
 {
+#ifndef NDEBUG
 #if defined(__FreeBSD__) || defined(__DragonFly__)
     __assert(msg, file, line, func);
 #elif defined(__NetBSD__) || defined(__OpenBSD__) || defined(__CYGWIN__)
@@ -46,6 +49,7 @@ void __assert_rtn(const char *func, const char *file, int line, const char *msg)
     fflush(NULL);
     abort();
 #endif /* __FreeBSD__ */
+#endif /* NDEBUG */
 }
 
 int _NSGetExecutablePath(char *epath, unsigned int *size)
@@ -165,33 +169,32 @@ kern_return_t mach_timebase_info(mach_timebase_info_t info)
 #if defined(__ppc__) && !defined(__ppc64__)
 
 /*
- * __sync_fetch_and_add_8 is missing on ppc 32-bit for some reason.
+ * __atomic_fetch_and_add_8 is missing on ppc 32-bit for some reason.
  */
 
 #include <pthread.h>
-static pthread_mutex_t lock;
 
-__attribute__((constructor (101)))
-static void init_mutex() { pthread_mutex_init(&lock, NULL); }
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
-int64_t __clang_does_not_like_redeclaring_sync_fetch_and_add_8(
-    volatile int64_t *ptr, int64_t value, ...)
+int64_t OSAtomicAdd64(int64_t __theAmount, volatile int64_t *__theValue)
 {
+    int64_t oldValue;
     pthread_mutex_lock(&lock);
-    *ptr = value;
+
+    oldValue = *__theValue;
+    *__theValue += __theAmount;
+
     pthread_mutex_unlock(&lock);
-    return *ptr;
+
+    return oldValue;
 }
 
-asm
-(
-    ".global __sync_fetch_and_add_8\n"
-    ".weak   __sync_fetch_and_add_8\n"
-    ".type   __sync_fetch_and_add_8, @function\n"
-    "__sync_fetch_and_add_8:\n"
-    "b       __clang_does_not_like_redeclaring_sync_fetch_and_add_8\n"
-    ".size   __sync_fetch_and_add_8, .-__sync_fetch_and_add_8"
-);
+#else
+
+int64_t OSAtomicAdd64(int64_t __theAmount, volatile int64_t *__theValue)
+{
+   return __sync_fetch_and_add(__theValue, __theAmount);
+}
 
 #endif /* __ppc__ && !__ppc64__ */
 
@@ -200,9 +203,6 @@ int32_t OSAtomicAdd32(int32_t __theAmount, volatile int32_t *__theValue)
    return __sync_fetch_and_add(__theValue, __theAmount);
 }
 
-int64_t OSAtomicAdd64(int64_t __theAmount, volatile int64_t *__theValue)
-{
-   return __sync_fetch_and_add(__theValue, __theAmount);
-}
+
 
 #endif /* __APPLE__ */

@@ -42,6 +42,7 @@ namespace branch_island {
 
 
 static std::map<const Atom*, uint64_t> sAtomToAddress;
+static std::map<const Atom*, unsigned> sAtomToSectionIndex;
 
 
 struct TargetAndOffset { const ld::Atom* atom; uint32_t offset; };
@@ -60,6 +61,7 @@ public:
 static bool _s_log = false;
 static ld::Section _s_text_section("__TEXT", "__text", ld::Section::typeCode);
 
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 class PPCBranchIslandAtom : public ld::Atom {
 public:
 	PPCBranchIslandAtom(const char* nm, const ld::Atom* target, TargetAndOffset finalTarget)
@@ -96,8 +98,9 @@ private:
 	const ld::Atom*		_target;
 	TargetAndOffset		_finalTarget;
 };
+#endif // SUPPORT_ARCH_ppc
 
-#if SUPPORT_ARCH_arm64
+#if SUPPORT_ARCH_arm64 || SUPPORT_ARCH_arm64_32
 
 class ARM64BranchIslandAtom : public ld::Atom {
 public:
@@ -127,6 +130,41 @@ private:
 	const char*								_name;
 	ld::Fixup								_fixup1;
 	ld::Fixup								_fixup2;
+};
+#endif
+
+
+#if SUPPORT_ARCH_riscv32
+class RiscV32BranchIslandAtom : public ld::Atom {
+public:
+											RiscV32BranchIslandAtom(const char* nm, const ld::Atom* target, TargetAndOffset finalTarget)
+				: ld::Atom(_s_text_section, ld::Atom::definitionRegular, ld::Atom::combineNever,
+							ld::Atom::scopeLinkageUnit, ld::Atom::typeBranchIsland,
+							ld::Atom::symbolTableIn, false, false, false, ld::Atom::Alignment(2)),
+				_name(nm),
+				_fixup1(0, ld::Fixup::k1of3, ld::Fixup::kindSetTargetAddress, target),
+				_fixup2(0, ld::Fixup::k2of3, ld::Fixup::kindStoreRISCVBranch20),
+				_fixup3(0, ld::Fixup::k3of3, ld::Fixup::kindIslandTarget, finalTarget.atom) {
+					if (_s_log) fprintf(stderr, "%p: riscv branch island to final target %s\n",
+										this, finalTarget.atom->name());
+				}
+
+	virtual const ld::File*					file() const					{ return NULL; }
+	virtual const char*						name() const					{ return _name; }
+	virtual uint64_t						size() const					{ return 4; }
+	virtual uint64_t						objectAddress() const			{ return 0; }
+	virtual void							copyRawContent(uint8_t buffer[]) const {
+		OSWriteLittleInt32(buffer, 0, 0x0000006F);
+	}
+	virtual void							setScope(Scope)					{ }
+	virtual ld::Fixup::iterator				fixupsBegin() const				{ return (ld::Fixup*)&_fixup1; }
+	virtual ld::Fixup::iterator				fixupsEnd()	const 				{ return &((ld::Fixup*)&_fixup2)[3]; }
+
+private:
+	const char*								_name;
+	ld::Fixup								_fixup1;
+	ld::Fixup								_fixup2;
+	ld::Fixup								_fixup3;
 };
 #endif
 
@@ -163,15 +201,15 @@ private:
 
 
 
-class ARMtoThumb1BranchIslandAtom : public ld::Atom {
+class Thumb1toThumbBranchIslandAtom : public ld::Atom {
 public:
-											ARMtoThumb1BranchIslandAtom(const char* nm, const ld::Atom* target, TargetAndOffset finalTarget)
+											Thumb1toThumbBranchIslandAtom(const char* nm, const ld::Atom* target, TargetAndOffset finalTarget)
 				: ld::Atom(_s_text_section, ld::Atom::definitionRegular, ld::Atom::combineNever,
 							ld::Atom::scopeLinkageUnit, ld::Atom::typeBranchIsland, 
-							ld::Atom::symbolTableIn, false, false, false, ld::Atom::Alignment(2)), 
+							ld::Atom::symbolTableIn, false, true, false, ld::Atom::Alignment(2)),
 				_name(nm),
 				_finalTarget(finalTarget) {
-					if (_s_log) fprintf(stderr, "%p: ARM-to-thumb1 branch island to final target %s\n", 
+					if (_s_log) fprintf(stderr, "%p: Thumb1-to-thumb branch island to final target %s\n",
 										this, finalTarget.atom->name());
 				}
 
@@ -181,14 +219,16 @@ public:
 	virtual uint64_t						objectAddress() const			{ return 0; }
 	virtual void							copyRawContent(uint8_t buffer[]) const {
 		// There is no large displacement thumb1 branch instruction.
-		// Instead use ARM instructions that can jump to thumb.
 		// we use a 32-bit displacement, so we can directly jump to target which means no island hopping
-		int64_t displacement = _finalTarget.atom->finalAddress() + _finalTarget.offset - (this->finalAddress() + 12);
+		int64_t displacement = _finalTarget.atom->finalAddress() + _finalTarget.offset - (this->finalAddress() + 8);
 		if ( _finalTarget.atom->isThumb() )
 			displacement |= 1;
-		OSWriteLittleInt32(&buffer[ 0], 0, 0xe59fc004);	// 	ldr  ip, pc + 4
-		OSWriteLittleInt32(&buffer[ 4], 0, 0xe08fc00c);	// 	add	 ip, pc, ip
-		OSWriteLittleInt32(&buffer[ 8], 0, 0xe12fff1c);	// 	bx	 ip
+		OSWriteLittleInt16(&buffer[ 0], 0, 0x4684); // mov ip, r0
+		OSWriteLittleInt16(&buffer[ 2], 0, 0x4802); // ldr r0, [pc, #8]
+		OSWriteLittleInt16(&buffer[ 4], 0, 0x4478); // add r0, pc
+		OSWriteLittleInt16(&buffer[ 6], 0, 0xb401); // push {r0}
+		OSWriteLittleInt16(&buffer[ 8], 0, 0x4660); // mov r0, ip
+		OSWriteLittleInt16(&buffer[10], 0, 0xbd00); // pop {pc}
 		OSWriteLittleInt32(&buffer[12], 0, displacement);	// 	.long target-this		
 	}
 	virtual void							setScope(Scope)					{ }
@@ -237,7 +277,7 @@ public:
 											Thumb2toThumbBranchAbsoluteIslandAtom(const char* nm, const ld::Section& inSect, TargetAndOffset finalTarget)
 				: ld::Atom(inSect, ld::Atom::definitionRegular, ld::Atom::combineNever,
 							ld::Atom::scopeLinkageUnit, ld::Atom::typeBranchIsland, 
-							ld::Atom::symbolTableIn, false, true, false, ld::Atom::Alignment(1)), 
+							ld::Atom::symbolTableIn, false, true, false, ld::Atom::Alignment(1)),
 				_name(nm),
 				_fixup1(0, ld::Fixup::k1of2, ld::Fixup::kindSetTargetAddress, finalTarget.atom),
 				_fixup2(0, ld::Fixup::k2of2, ld::Fixup::kindStoreThumbLow16),
@@ -272,31 +312,35 @@ private:
 
 
 
-class NoPicARMtoThumbMBranchIslandAtom : public ld::Atom {
+class NoPicThumb1toThumbBranchIslandAtom : public ld::Atom {
 public:
-											NoPicARMtoThumbMBranchIslandAtom(const char* nm, const ld::Atom* target, TargetAndOffset finalTarget)
+											NoPicThumb1toThumbBranchIslandAtom(const char* nm, const ld::Atom* target, TargetAndOffset finalTarget)
 				: ld::Atom(_s_text_section, ld::Atom::definitionRegular, ld::Atom::combineNever,
 							ld::Atom::scopeLinkageUnit, ld::Atom::typeBranchIsland, 
-							ld::Atom::symbolTableIn, false, false, false, ld::Atom::Alignment(2)), 
+							ld::Atom::symbolTableIn, false, true, false, ld::Atom::Alignment(2)),
 				_name(nm),
 				_finalTarget(finalTarget) {
-					if (_s_log) fprintf(stderr, "%p: NoPIC ARM-to-Thumb branch island to final target %s\n", 
+					if (_s_log) fprintf(stderr, "%p: NoPIC Thumb1-to-Thumb branch island to final target %s\n",
 										this, finalTarget.atom->name());
 					}
 
 	virtual const ld::File*					file() const					{ return NULL; }
 	virtual const char*						name() const					{ return _name; }
-	virtual uint64_t						size() const					{ return 8; }
+	virtual uint64_t						size() const					{ return 16; }
 	virtual uint64_t						objectAddress() const			{ return 0; }
 	virtual void							copyRawContent(uint8_t buffer[]) const {
 		// There is no large displacement thumb1 branch instruction.
-		// Instead use ARM instructions that can jump to thumb.
 		// we use a 32-bit displacement, so we can directly jump to final target which means no island hopping
 		uint32_t targetAddr = _finalTarget.atom->finalAddress();
 		if ( _finalTarget.atom->isThumb() )
 			targetAddr |= 1;
-		OSWriteLittleInt32(&buffer[0], 0, 0xe51ff004);	// 	ldr	pc, [pc, #-4]
-		OSWriteLittleInt32(&buffer[4], 0, targetAddr);	// 	.long target-this		
+		OSWriteLittleInt16(&buffer[ 0], 0, 0x4684);     // mov ip, r0
+		OSWriteLittleInt16(&buffer[ 2], 0, 0x4802);     // ldr r0, [pc, #8]
+		OSWriteLittleInt16(&buffer[ 4], 0, 0xb401);     // push {r0}
+		OSWriteLittleInt16(&buffer[ 6], 0, 0x4660);     // mov r0, ip
+		OSWriteLittleInt16(&buffer[ 8], 0, 0xbd00);     // pop {pc}
+		OSWriteLittleInt16(&buffer[10], 0, 0x46c0);     // nop (mov r8, r8)
+		OSWriteLittleInt32(&buffer[12], 0, targetAddr); // .long target
 	}
 	virtual void							setScope(Scope)					{ }
 
@@ -321,36 +365,43 @@ static ld::Atom* makeBranchIsland(const Options& opts, ld::Fixup::Kind kind, int
 	}
 
 	switch ( kind ) {
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 		case ld::Fixup::kindStorePPCBranch24:
 		case ld::Fixup::kindStoreTargetAddressPPCBranch24:
 			return new PPCBranchIslandAtom(name, nextTarget, finalTarget);
 			break;
+#endif // SUPPORT_ARCH_ppc
 		case ld::Fixup::kindStoreARMBranch24:
 		case ld::Fixup::kindStoreThumbBranch22:
 		case ld::Fixup::kindStoreTargetAddressARMBranch24:
 		case ld::Fixup::kindStoreTargetAddressThumbBranch22:
-			if ( crossSectionBranch && opts.preferSubArchitecture() && opts.archSupportsThumb2() ) {
+			if ( crossSectionBranch && opts.archSupportsThumb2() ) {
 				return new Thumb2toThumbBranchAbsoluteIslandAtom(name, inSect, finalTarget);
 			}
 			else if ( finalTarget.atom->isThumb() ) {
-				if ( opts.preferSubArchitecture() && opts.archSupportsThumb2() ) {
+				if ( opts.archSupportsThumb2() ) {
 					return new Thumb2toThumbBranchIslandAtom(name, nextTarget, finalTarget);
 				}
 				else if ( opts.outputSlidable() ) {
-					return new ARMtoThumb1BranchIslandAtom(name, nextTarget, finalTarget);
+					return new Thumb1toThumbBranchIslandAtom(name, nextTarget, finalTarget);
 				}
 				else {
-					return new NoPicARMtoThumbMBranchIslandAtom(name, nextTarget, finalTarget);
+					return new NoPicThumb1toThumbBranchIslandAtom(name, nextTarget, finalTarget);
 				}
 			}
 			else {
 				return new ARMtoARMBranchIslandAtom(name, nextTarget, finalTarget);
 			}
 			break;
-#if SUPPORT_ARCH_arm64
+#if SUPPORT_ARCH_arm64 || SUPPORT_ARCH_arm64_32
 	    case ld::Fixup::kindStoreARM64Branch26:
 		case ld::Fixup::kindStoreTargetAddressARM64Branch26:
 			return new ARM64BranchIslandAtom(name, nextTarget, finalTarget);
+			break;
+#endif
+#if SUPPORT_ARCH_riscv32
+		case ld::Fixup::kindStoreRISCVBranch20:
+			return new RiscV32BranchIslandAtom(name, nextTarget, finalTarget);
 			break;
 #endif
 		default:
@@ -371,7 +422,7 @@ static uint64_t textSizeWhenMightNeedBranchIslands(const Options& opts, bool see
 		case CPU_TYPE_ARM:
 			if ( ! seenThumbBranch )
 				return 32000000;  // ARM can branch +/- 32MB
-			else if ( opts.preferSubArchitecture() && opts.archSupportsThumb2() ) 
+			else if ( opts.archSupportsThumb2() )
 				return 16000000;  // thumb2 can branch +/- 16MB
 			else
 				return  4000000;  // thumb1 can branch +/- 4MB
@@ -379,6 +430,16 @@ static uint64_t textSizeWhenMightNeedBranchIslands(const Options& opts, bool see
 #if SUPPORT_ARCH_arm64
 		case CPU_TYPE_ARM64:
 			return 128000000; // arm64 can branch +/- 128MB
+			break;
+#endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			return 128000000; // arm64_32 can branch +/- 128MB
+			break;
+#endif
+#if SUPPORT_ARCH_riscv32
+		case CPU_TYPE_RISCV32:
+			return 1000000; // risvc can branch +/- 1MB
 			break;
 #endif
 	}
@@ -397,7 +458,7 @@ static uint64_t maxDistanceBetweenIslands(const Options& opts, bool seenThumbBra
 		case CPU_TYPE_ARM:
 			if ( ! seenThumbBranch )
 				return 30*1024*1024;	// 2MB of branch islands per 32MB
-			else if ( opts.preferSubArchitecture() && opts.archSupportsThumb2() ) 
+			else if ( opts.archSupportsThumb2() )
 				return 14*1024*1024;	// 2MB of branch islands per 16MB
 			else
 				return 3500000;			// 0.5MB of branch islands per 4MB
@@ -405,6 +466,16 @@ static uint64_t maxDistanceBetweenIslands(const Options& opts, bool seenThumbBra
 #if SUPPORT_ARCH_arm64
 		case CPU_TYPE_ARM64:
 			return 124*1024*1024;		 // 4MB of branch islands per 128MB
+			break;
+#endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			return 124*1024*1024;		 // 4MB of branch islands per 128MB
+			break;
+#endif
+#if SUPPORT_ARCH_riscv32
+		case CPU_TYPE_RISCV32:
+			return 0xf0000;				// 64KB of branch islands per 1MB
 			break;
 #endif
 	}
@@ -437,7 +508,7 @@ static uint64_t maxDistanceBetweenIslands(const Options& opts, bool seenThumbBra
 //
 
 
-static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::Internal::FinalSection* textSection, unsigned stubCount)
+static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::Internal::FinalSection* textSection, size_t stubsSize)
 {
 	// assign section offsets to each atom in __text section, watch for thumb branches, and find total size
 	bool hasThumbBranches = false;
@@ -470,16 +541,24 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
 				case ld::Fixup::kindStoreTargetAddressThumbBranch22:
 					hasThumbBranches = true;
 					// fall into arm branch case
+					[[clang::fallthrough]];
 				case ld::Fixup::kindStoreARMBranch24:
 				case ld::Fixup::kindStoreTargetAddressARMBranch24:
 					haveBranch = true;
 					break;
+#if SUPPORT_ARCH_riscv32
+				case ld::Fixup::kindStoreRISCVBranch20:
+					haveBranch = true;
+					break;
+#endif
                 default:
                     break;   
 			}
-			if ( haveBranch && (target->contentType() != ld::Atom::typeStub) ) {
+			// ignore LTO proxies that weren't built, they'll be diagnosed when writing the output file
+			if ( haveBranch && (target->section().type() != ld::Section::typeStub) && (target->section().type() != ld::Section::typeStubObjC)
+					&& (target->contentType() != ld::Atom::typeLTOtemporary) ) {
 				// <rdar://problem/14792124> haveCrossSectionBranches only applies to -preload builds
-				if ( preload && (atom->section() != target->section()) )
+				if ( preload && (sAtomToSectionIndex[atom] != sAtomToSectionIndex[target]) )
 					haveCrossSectionBranches = true;
 			}
 		}
@@ -496,7 +575,7 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
 		(const_cast<ld::Atom*>(atom))->setSectionOffset(offset);
 		offset += atom->size();
 	}
-	uint64_t totalTextSize = offset + stubCount*16;
+	uint64_t totalTextSize = offset + stubsSize;
 	if ( (totalTextSize < textSizeWhenMightNeedBranchIslands(opts, hasThumbBranches)) && !haveCrossSectionBranches )
 		return;
 	if (_s_log) fprintf(stderr, "ld: section %s size=%llu, might need branch islands\n", textSection->sectionName(), totalTextSize);
@@ -540,7 +619,7 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
 	for(int i=0; i < kIslandRegionsCount; ++i) {
 		regionsMap[i] = new AtomToIsland();
 		regionsIslands[i] = new std::vector<const ld::Atom*>();
-		regionAddresses[i] = branchIslandInsertionPoints[i]->sectionOffset() + branchIslandInsertionPoints[i]->size();
+		regionAddresses[i] = branchIslandInsertionPoints[i]->sectionOffset() + branchIslandInsertionPoints[i]->size() + textSection->address;
 		if (_s_log) fprintf(stderr, "ld: branch islands will be inserted at 0x%08llX after %s\n", regionAddresses[i], branchIslandInsertionPoints[i]->name());
 	}
 	unsigned int islandCount = 0;
@@ -576,30 +655,41 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
 				case ld::Fixup::kindAddAddend:
 					addend = fit->u.addend;
 					break;
+#if SUPPORT_ARCH_ppc // not ported to 957.1 yet
 				case ld::Fixup::kindStorePPCBranch24:
 				case ld::Fixup::kindStoreTargetAddressPPCBranch24:
+#endif // SUPPORT_ARCH_ppc
 				case ld::Fixup::kindStoreARMBranch24:
 				case ld::Fixup::kindStoreThumbBranch22:
 				case ld::Fixup::kindStoreTargetAddressARMBranch24:
 				case ld::Fixup::kindStoreTargetAddressThumbBranch22:
-#if SUPPORT_ARCH_arm64
+#if SUPPORT_ARCH_arm64 || SUPPORT_ARCH_arm64_32
 				case ld::Fixup::kindStoreARM64Branch26:
 				case ld::Fixup::kindStoreTargetAddressARM64Branch26:
 #endif
 					haveBranch = true;
 					break;
+#if SUPPORT_ARCH_riscv32
+				case ld::Fixup::kindStoreRISCVBranch20:
+					haveBranch = true;
+					break;
+#endif
                 default:
                     break;   
 			}
+			// ignore LTO proxies that weren't built, they'll be diagnosed when writing the output file
+			if ( haveBranch && target && target->contentType() == Atom::ContentType::typeLTOtemporary )
+				haveBranch = false;
+
 			if ( haveBranch ) {
-				bool crossSectionBranch = ( preload && (atom->section() != target->section()) );
+				bool crossSectionBranch = ( preload && (sAtomToSectionIndex[atom] != sAtomToSectionIndex[target]) );
 				int64_t srcAddr = atom->sectionOffset() + fit->offsetInAtom;
 				int64_t dstAddr = target->sectionOffset() + addend;
 				if ( preload ) {
 					srcAddr = sAtomToAddress[atom] + fit->offsetInAtom;
 					dstAddr = sAtomToAddress[target] + addend;
 				}
-				if ( target->section().type() == ld::Section::typeStub )
+				if ( (target->section().type() == ld::Section::typeStub) || (target->section().type() == ld::Section::typeStubObjC) )
 					dstAddr = totalTextSize;
 				int64_t displacement = dstAddr - srcAddr;
 				TargetAndOffset finalTargetAndOffset = { target, (uint32_t)addend };
@@ -615,7 +705,6 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
 												island, island->name(), displacement);
 						++islandCount;
 						regionsIslands[0]->push_back(island);
-						state.atomToSection[island] = textSection;
 					}
 					else {
 						island = pos->second;
@@ -639,7 +728,6 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
 								(*region)[finalTargetAndOffset] = island;
 								if (_s_log) fprintf(stderr, "added forward branching island %p %s to region %d for %s\n", island, island->name(), i, atom->name());
 								regionsIslands[i]->push_back(island);
-								state.atomToSection[island] = textSection;
 								++islandCount;
 								nextTarget = island;
 							}
@@ -666,7 +754,6 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
 								(*region)[finalTargetAndOffset] = island;
 								if (_s_log) fprintf(stderr, "added back branching island %p %s to region %d for %s\n", island, island->name(), i, atom->name());
 								regionsIslands[i]->push_back(island);
-								state.atomToSection[island] = textSection;
 								++islandCount;
 								prevTarget = island;
 							}
@@ -716,6 +803,7 @@ static void buildAddressMap(const Options& opts, ld::Internal& state) {
 	// Assign addresses to atoms in a side table
 	const bool log = false;
 	if ( log ) fprintf(stderr, "buildAddressMap()\n");
+	unsigned sectionIndex = 1;
 	for (std::vector<ld::Internal::FinalSection*>::iterator sit = state.sections.begin(); sit != state.sections.end(); ++sit) {
 		ld::Internal::FinalSection* sect = *sit;
 		uint16_t maxAlignment = 0;
@@ -740,9 +828,11 @@ static void buildAddressMap(const Options& opts, ld::Internal& state) {
 			
 			if ( log ) fprintf(stderr, "    0x%08llX atom=%p, name=%s\n", sect->address+offset, atom, atom->name());
 			sAtomToAddress[atom] = sect->address + offset;
-			
+			sAtomToSectionIndex[atom] = sectionIndex;
+
 			offset += atom->size();
 		}
+		++sectionIndex;
 	}
 
 	
@@ -766,6 +856,12 @@ void doPass(const Options& opts, ld::Internal& state)
 #if SUPPORT_ARCH_arm64
 		case CPU_TYPE_ARM64:
 #endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+#endif
+#if SUPPORT_ARCH_riscv32
+		case CPU_TYPE_RISCV32:
+#endif
 			break;
 		default:
 			return;
@@ -776,18 +872,18 @@ void doPass(const Options& opts, ld::Internal& state)
 	}
 	
 	// scan sections for number of stubs
-	unsigned stubCount = 0;
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit=state.sections.begin(); sit != state.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
+	size_t stubsSize = 0;
+	for (const ld::Internal::FinalSection* sect : state.sections) {
 		if ( sect->type() == ld::Section::typeStub )
-			stubCount = sect->atoms.size();
+			stubsSize += sect->atoms.size() * 16;
+		else if ( sect->type() == ld::Section::typeStubObjC )
+			stubsSize += sect->atoms.size() * 32;
 	}
 
 	// scan sections and add island to each code section
-	for (std::vector<ld::Internal::FinalSection*>::iterator sit=state.sections.begin(); sit != state.sections.end(); ++sit) {
-		ld::Internal::FinalSection* sect = *sit;
-		if ( sect->type() == ld::Section::typeCode ) 
-			makeIslandsForSection(opts, state, sect, stubCount);
+	for (ld::Internal::FinalSection* sect : state.sections) {
+		if ( sect->type() == ld::Section::typeCode )
+			makeIslandsForSection(opts, state, sect, stubsSize);
 	}
 }
 

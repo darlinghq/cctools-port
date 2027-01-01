@@ -76,14 +76,8 @@ public:
 	virtual uint64_t						objectAddress() const			{ return 0; }
 	virtual void							copyRawContent(uint8_t buffer[]) const;
 	virtual void							setScope(Scope)					{ }
-#ifdef DARLING
-	// For some standard libraries, there is an assertion check in operator[] for accessing the index out of bounds
 	virtual ld::Fixup::iterator				fixupsBegin() const				{ return (ld::Fixup*)_fixups.data(); }
-	virtual ld::Fixup::iterator				fixupsEnd()	const 				{ return (ld::Fixup*)_fixups.data() + _fixups.size(); }
-#else // !DARLING
-	virtual ld::Fixup::iterator				fixupsBegin() const				{ return (ld::Fixup*)&_fixups[0]; }
-	virtual ld::Fixup::iterator				fixupsEnd()	const 				{ return (ld::Fixup*)&_fixups[_fixups.size()]; }
-#endif // DARLING
+	virtual ld::Fixup::iterator				fixupsEnd()	const 				{ return (ld::Fixup*)(_fixups.data() + _fixups.size()); }
 
 private:
 	typedef typename A::P						P;
@@ -310,6 +304,13 @@ bool UnwindInfoAtom<arm64>::encodingMeansUseDwarf(compact_unwind_encoding_t enc)
 	return ((enc & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_DWARF);
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+bool UnwindInfoAtom<arm64_32>::encodingMeansUseDwarf(compact_unwind_encoding_t enc)
+{
+	return ((enc & UNWIND_ARM64_MODE_MASK) == UNWIND_ARM64_MODE_DWARF);
+}
+#endif
 
 template <>
 bool UnwindInfoAtom<arm>::encodingMeansUseDwarf(compact_unwind_encoding_t enc)
@@ -346,7 +347,10 @@ void UnwindInfoAtom<A>::compressDuplicates(const std::vector<UnwindEntry>& entri
 	uniqueEntries.reserve(entries.size());
 	UnwindEntry last(NULL, 0, 0, NULL, NULL, NULL, 0xFFFFFFFF);
 	for(std::vector<UnwindEntry>::const_iterator it=entries.begin(); it != entries.end(); ++it) {
-		const UnwindEntry& next = *it;
+		UnwindEntry next = *it;
+		// ld64-port: -no_dwarf_unwind has removed the FDE, so there is no unwind info
+		if ( (next.fde == NULL) && encodingMeansUseDwarf(next.encoding) )
+			next = UnwindEntry(next.func, next.funcTentAddress, next.functionOffset, NULL, NULL, NULL, 0);
 		bool newNeedsDwarf = encodingMeansUseDwarf(next.encoding);
 		bool cannotBeMerged = encodingCannotBeMerged(next.encoding);
 		// remove entries which have same encoding and personalityPointer as last one
@@ -454,6 +458,15 @@ void UnwindInfoAtom<arm64>::addCompressedAddressOffsetFixup(uint32_t offset, con
 	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k3of3, ld::Fixup::kindStoreLittleEndianLow24of32));
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void UnwindInfoAtom<arm64_32>::addCompressedAddressOffsetFixup(uint32_t offset, const ld::Atom* func, const ld::Atom* fromFunc)
+{
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k1of3, ld::Fixup::kindSetTargetAddress, func));
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k2of3, ld::Fixup::kindSubtractTargetAddress, fromFunc));
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k3of3, ld::Fixup::kindStoreLittleEndianLow24of32));
+}
+#endif
 
 template <>
 void UnwindInfoAtom<arm>::addCompressedAddressOffsetFixup(uint32_t offset, const ld::Atom* func, const ld::Atom* fromFunc)
@@ -492,6 +505,14 @@ void UnwindInfoAtom<arm64>::addCompressedEncodingFixup(uint32_t offset, const ld
 	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k2of2, ld::Fixup::kindStoreLittleEndianLow24of32));
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void UnwindInfoAtom<arm64_32>::addCompressedEncodingFixup(uint32_t offset, const ld::Atom* fde)
+{
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k1of2, ld::Fixup::kindSetTargetSectionOffset, fde));
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k2of2, ld::Fixup::kindStoreLittleEndianLow24of32));
+}
+#endif
 
 template <>
 void UnwindInfoAtom<arm>::addCompressedEncodingFixup(uint32_t offset, const ld::Atom* fde)
@@ -521,6 +542,14 @@ void UnwindInfoAtom<arm64>::addRegularAddressFixup(uint32_t offset, const ld::At
 	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k2of2, ld::Fixup::kindStoreLittleEndian32));
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void UnwindInfoAtom<arm64_32>::addRegularAddressFixup(uint32_t offset, const ld::Atom* func)
+{
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k1of2, ld::Fixup::kindSetTargetImageOffset, func));
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k2of2, ld::Fixup::kindStoreLittleEndian32));
+}
+#endif
 
 template <>
 void UnwindInfoAtom<arm>::addRegularAddressFixup(uint32_t offset, const ld::Atom* func)
@@ -550,6 +579,14 @@ void UnwindInfoAtom<arm64>::addRegularFDEOffsetFixup(uint32_t offset, const ld::
 	_fixups.push_back(ld::Fixup(offset+4, ld::Fixup::k2of2, ld::Fixup::kindStoreLittleEndianLow24of32));
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void UnwindInfoAtom<arm64_32>::addRegularFDEOffsetFixup(uint32_t offset, const ld::Atom* fde)
+{
+	_fixups.push_back(ld::Fixup(offset+4, ld::Fixup::k1of2, ld::Fixup::kindSetTargetSectionOffset, fde));
+	_fixups.push_back(ld::Fixup(offset+4, ld::Fixup::k2of2, ld::Fixup::kindStoreLittleEndianLow24of32));
+}
+#endif
 
 template <>
 void UnwindInfoAtom<arm>::addRegularFDEOffsetFixup(uint32_t offset, const ld::Atom* fde)
@@ -579,6 +616,14 @@ void UnwindInfoAtom<arm64>::addImageOffsetFixup(uint32_t offset, const ld::Atom*
 	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k2of2, ld::Fixup::kindStoreLittleEndian32));
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void UnwindInfoAtom<arm64_32>::addImageOffsetFixup(uint32_t offset, const ld::Atom* targ)
+{
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k1of2, ld::Fixup::kindSetTargetImageOffset, targ));
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k2of2, ld::Fixup::kindStoreLittleEndian32));
+}
+#endif
 
 template <>
 void UnwindInfoAtom<arm>::addImageOffsetFixup(uint32_t offset, const ld::Atom* targ)
@@ -611,6 +656,15 @@ void UnwindInfoAtom<arm64>::addImageOffsetFixupPlusAddend(uint32_t offset, const
 	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k3of3, ld::Fixup::kindStoreLittleEndian32));
 }
 
+#if SUPPORT_ARCH_arm64_32
+template <>
+void UnwindInfoAtom<arm64_32>::addImageOffsetFixupPlusAddend(uint32_t offset, const ld::Atom* targ, uint32_t addend)
+{
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k1of3, ld::Fixup::kindSetTargetImageOffset, targ));
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k2of3, ld::Fixup::kindAddAddend, addend));
+	_fixups.push_back(ld::Fixup(offset, ld::Fixup::k3of3, ld::Fixup::kindStoreLittleEndian32));
+}
+#endif
 
 template <>
 void UnwindInfoAtom<arm>::addImageOffsetFixupPlusAddend(uint32_t offset, const ld::Atom* targ, uint32_t addend)
@@ -818,7 +872,7 @@ static uint64_t calculateEHFrameSize(ld::Internal& state)
 	return size;
 }
 
-static void getAllUnwindInfos(const ld::Internal& state, std::vector<UnwindEntry>& entries)
+static void getAllUnwindInfos(const Options& opts, const ld::Internal& state, std::vector<UnwindEntry>& entries)
 {
 	uint64_t address = 0;
 	for (std::vector<ld::Internal::FinalSection*>::const_iterator sit=state.sections.begin(); sit != state.sections.end(); ++sit) {
@@ -899,6 +953,8 @@ static void getAllUnwindInfos(const ld::Internal& state, std::vector<UnwindEntry
 						}
 					}
 				}
+				if ( opts.removeDwarfUnwindSections() )
+					fde = NULL;
 				for ( ld::Atom::UnwindInfo::iterator uit = atom->beginUnwind(); uit != atom->endUnwind(); ++uit ) {
 					entries.push_back(UnwindEntry(atom, address, uit->startOffset, fde, lsda, personalityPointer, uit->unwindInfo));
 				}
@@ -914,7 +970,7 @@ static void makeFinalLinkedImageCompactUnwindSection(const Options& opts, ld::In
 	// walk every atom and gets its unwind info
 	std::vector<UnwindEntry> entries;
 	entries.reserve(64);
-	getAllUnwindInfos(state, entries);
+	getAllUnwindInfos(opts, state, entries);
 
 	// don't generate an __unwind_info section if there is no code in this linkage unit
 	if ( entries.size() == 0 )
@@ -938,6 +994,11 @@ static void makeFinalLinkedImageCompactUnwindSection(const Options& opts, ld::In
 #if SUPPORT_ARCH_arm64
 		case CPU_TYPE_ARM64:
 			state.addAtom(*new UnwindInfoAtom<arm64>(entries, ehFrameSize));
+			break;
+#endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			state.addAtom(*new UnwindInfoAtom<arm64_32>(entries, ehFrameSize));
 			break;
 #endif
 #if SUPPORT_ARCH_arm_any
@@ -966,8 +1027,8 @@ public:
 	virtual uint64_t						objectAddress() const			{ return 0; }
 	virtual void							copyRawContent(uint8_t buffer[]) const;
 	virtual void							setScope(Scope)					{ }
-	virtual ld::Fixup::iterator				fixupsBegin() const				{ return (ld::Fixup*)&_fixups[0]; }
-	virtual ld::Fixup::iterator				fixupsEnd()	const 				{ return (ld::Fixup*)&_fixups[_fixups.size()]; }
+	virtual ld::Fixup::iterator				fixupsBegin() const				{ return (ld::Fixup*)_fixups.data(); }
+	virtual ld::Fixup::iterator				fixupsEnd()	const 				{ return (ld::Fixup*)(_fixups.data() + _fixups.size()); }
 
 private:
 	typedef typename A::P						P;
@@ -997,6 +1058,10 @@ template <> ld::Fixup::Kind CompactUnwindAtom<x86_64>::_s_pointerStoreKind = ld:
 #if SUPPORT_ARCH_arm64
 template <> ld::Fixup::Kind CompactUnwindAtom<arm64>::_s_pointerKind = ld::Fixup::kindStoreLittleEndian64;
 template <> ld::Fixup::Kind CompactUnwindAtom<arm64>::_s_pointerStoreKind = ld::Fixup::kindStoreTargetAddressLittleEndian64;
+#endif
+#if SUPPORT_ARCH_arm64_32
+template <> ld::Fixup::Kind CompactUnwindAtom<arm64_32>::_s_pointerKind = ld::Fixup::kindStoreLittleEndian32;
+template <> ld::Fixup::Kind CompactUnwindAtom<arm64_32>::_s_pointerStoreKind = ld::Fixup::kindStoreTargetAddressLittleEndian32;
 #endif
 template <> ld::Fixup::Kind CompactUnwindAtom<arm>::_s_pointerKind = ld::Fixup::kindStoreLittleEndian32;
 template <> ld::Fixup::Kind CompactUnwindAtom<arm>::_s_pointerStoreKind = ld::Fixup::kindStoreTargetAddressLittleEndian32;
@@ -1059,6 +1124,11 @@ static void makeCompactUnwindAtom(const Options& opts, ld::Internal& state, cons
 #if SUPPORT_ARCH_arm64
 		case CPU_TYPE_ARM64:
 			state.addAtom(*new CompactUnwindAtom<arm64>(state, atom, startOffset, endOffset-startOffset, cui));
+			break;
+#endif
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+			state.addAtom(*new CompactUnwindAtom<arm64_32>(state, atom, startOffset, endOffset-startOffset, cui));
 			break;
 #endif
 		case CPU_TYPE_ARM:

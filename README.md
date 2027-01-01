@@ -1,18 +1,18 @@
 # Apple cctools and ld64 port for Linux, *BSD and macOS #
 
-Current Version: cctools: 949.0.1, ld64: 512.4.  
+Current Version: cctools: 1035.1.102, ld64: 957.1.  
 Originally ported by [cjacker](http://ios-toolchain-based-on-clang-for-linux.googlecode.com).
 
 ## SUPPORTED HOSTS ##
 
-**SUPPORTED OPERATING SYSTEMS:**
+**SUPPORTED HOST OPERATING SYSTEMS:**
 
-Linux, Android (Termux), FreeBSD,  
-Mac OS X, iOS, OpenBSD and NetBSD
+Linux, FreeBSD, OpenBSD,  
+macOS, iOS
 
 **SUPPORTED HOST ARCHITECTURES:**
 
-x86, x86_64, arm, arm64/aarch64
+x86, x86_64, arm, arm64/AArch64, PowerPC/PowerPC64
 
 ## SUPPORTED TARGET ARCHITECTURES ##
 
@@ -20,7 +20,7 @@ armv6, armv7, armv7s, arm64, arm64e,
 arm64_32 (untested), i386, x86_64, x86_64h,  
 armv6m, armv7k, armv7m and armv7em
 
-arm64e requires [Apple LLVM/Clang](https://github.com/apple/llvm-project).
+`ld64` appears to support riscv32, although its exact use case is unclear.
 
 ## SUPPORTED TARGET OPERATING SYSTEMS ##
 
@@ -29,9 +29,16 @@ iOS Simluator, watchOS Simulator, DriverKit
 
 Not all of the targets have been tested.
 
+## TOOLS ##
+
+See [Tools](TOOLS.md) for the cctools and ld64 tool lists, including tools
+retained from earlier cctools releases.
+
 ## DEPENDENCIES ##
 
-`Clang 3.4+` 
+`Clang 10+`  
+`libstdc++` or `libc++` with C++20 support; depending on what your compiler uses  
+[`libdispatch-dev` and `libblocksruntime`](https://github.com/tpoechtrager/apple-libdispatch) (the runtime should be installed by the dispatch library)
 
 SDKs with .tdb stubs (>= Xcode 7) require the TAPI library to be installed.  
 => https://github.com/tpoechtrager/apple-libtapi
@@ -43,9 +50,9 @@ Optional, but recommended:
 
 `llvm-devel`               (For Link Time Optimization Support)  
 `uuid-devel`               (For ld64 `-random_uuid` Support)  
-`llvm-devel` + `xar-devel` (For ld64 `-bitcode_bundle` Support)
+`llvm-devel` + `xar-devel` (For ld64 `-bitcode_bundle` Support)  
 
-You can find xar [here](https://github.com/mackyle/xar).  
+You can find xar [here](https://github.com/tpoechtrager/xar).  
 Do not install libxar-dev on Ubuntu, it's a different package.
 
 ## INSTALLATION ##
@@ -70,10 +77,3 @@ This step is only required if you intend to use SDKs with .tdb stubs.
     make install
 
 target = `i386-apple-darwin11`, `x86_64-apple-darwin11`, `arm-apple-darwin11`, ...
-
-If you get compile errors because of `unistd.h`, then please run  
-`../tools/fix_unistd_issue.sh` and restart compiling.
-
-## TRAVIS CI ##
-
-[![Build Status](https://travis-ci.org/tpoechtrager/cctools-port.svg?branch=949.0.1-ld64-512.4)](https://travis-ci.org/tpoechtrager/cctools-port)

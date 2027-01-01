@@ -30,7 +30,7 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <sys/param.h>
-#include <sys/fcntl.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -38,6 +38,7 @@
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <atomic>
+#include <algorithm>
 #include <vector>
 #include <map>
 #include <unordered_set>
@@ -50,6 +51,8 @@
 #include "ld.hpp"
 #include "macho_relocatable_file.h"
 #include "lto_file.h"
+#include "SymbolTable.h"
+#include "Containers.h"
 
 // ld64-port: We keep this even though it has been removed upstream
 // as I am not sure if it won't break anything on all supported
@@ -83,8 +86,8 @@ public:
 	uint64_t							size() const override		{ return 0; }
 	uint64_t							objectAddress() const override { return 0; }
 	void								copyRawContent(uint8_t buffer[]) const override { }
-	ld::Fixup::iterator					fixupsBegin() const override	{ return &_undefs[0]; }
-	ld::Fixup::iterator					fixupsEnd()	const override 	{ return &_undefs[_undefs.size()]; }
+	ld::Fixup::iterator					fixupsBegin() const override	{ return _undefs.data(); }
+	ld::Fixup::iterator					fixupsEnd()	const override 	{ return _undefs.data() + _undefs.size(); }
 
 	// for adding references to symbols outside bitcode file
 	void										addReference(const char* nm)
@@ -120,6 +123,7 @@ public:
 																					{ return _debugInfoModTime; }
 	const std::vector<ld::relocatable::File::Stab>*	stabs()	const override			{ return NULL; }
 	bool										canScatterAtoms() const override		{ return true; }
+	void										forEachLtoSymbol(void (^handler)(const char*)) const override;
 	LinkerOptionsList*							linkerOptions() const override		{ return NULL; }
 	const ToolVersionList&						toolVersions() const override		{ return _toolVersions; }
 	bool												isThinLTO() const			{ return _isThinLTO; }
@@ -129,11 +133,13 @@ public:
 	lto_module_t										module()					{ return _module; }
 	class InternalAtom&									internalAtom()				{ return _internalAtom; }
 	void												setDebugInfo(ld::relocatable::File::DebugInfoKind k,
-																	const char* pth, time_t modTime, uint32_t subtype)
+																	const char* pth, time_t modTime, uint32_t subtype, uint8_t subtypeflags)
 																					{	_debugInfo = k; 
 																						_debugInfoPath = pth; 
 																						_debugInfoModTime = modTime; 
-																						_cpuSubType = subtype;}
+																						_cpuSubType = subtype;
+																						_cpuSubTypeFlags = subtypeflags;
+																					}
 
     static bool                                         sSupportsLocalContext;
     static bool                                         sHasTriedLocalContext;
@@ -161,6 +167,7 @@ private:
 	ld::Fixup								_fixupToInternal;
 	ld::relocatable::File::DebugInfoKind	_debugInfo; 
 	uint32_t								_cpuSubType;
+	uint8_t									_cpuSubTypeFlags;
 	ToolVersionList							_toolVersions;  // unused, may some day contain version of clang the created bitcode
 };
 
@@ -233,6 +240,7 @@ public:
 	static bool						libLTOisLoaded() { return (::lto_get_version() != NULL); }
 	static bool						optimize(   const std::vector<const ld::Atom*>&	allAtoms,
 												ld::Internal&						state,
+												const Options&								ldOptions,
 												const OptimizeOptions&				options,
 												ld::File::AtomHandler&				handler,
 												std::vector<const ld::Atom*>&		newAtoms, 
@@ -249,8 +257,7 @@ private:
 	static void ltoDiagnosticHandler(lto_codegen_diagnostic_severity_t, const char*, void*);
 #endif
 
-	typedef	std::unordered_set<const char*, ld::CStringHash, ld::CStringEquals>  CStringSet;
-	typedef std::unordered_map<const char*, Atom*, ld::CStringHash, ld::CStringEquals> CStringToAtom;
+	using CStringToAtom = ld::CStringMap<Atom*>;
 	
 	class AtomSyncer : public ld::File::AtomHandler {
 	public:
@@ -271,6 +278,7 @@ private:
 
 	static void						setPreservedSymbols(const std::vector<const ld::Atom*>&	allAtoms,
 														ld::Internal&						state,
+														const Options&							  ldOptions,
 														const OptimizeOptions&				options,
 														CStringToAtom &deadllvmAtoms,
 														CStringToAtom &llvmAtoms,
@@ -293,6 +301,7 @@ private:
 	static bool optimizeLTO(const std::vector<File*> files,
 							const std::vector<const ld::Atom*>&	allAtoms,
 							ld::Internal&						state,
+							const Options&							  ldOptions,
 							const OptimizeOptions&				options,
 							ld::File::AtomHandler&				handler,
 							std::vector<const ld::Atom*>&		newAtoms,
@@ -326,7 +335,7 @@ bool Parser::_s_llvmOptionsProcessed = false;
 bool Parser::validFile(const uint8_t* fileContent, uint64_t fileLength, cpu_type_t architecture, cpu_subtype_t subarch)
 {
 	for (const ArchInfo* t=archInfoArray; t->archName != NULL; ++t) {
-		if ( (architecture == t->cpuType) && (!(t->isSubType) || (subarch == t->cpuSubType)) ) {
+		if ( (architecture == t->cpuType) && (subarch == t->cpuSubType) ) {
 			bool result = ::lto_module_is_object_file_in_memory_for_target(fileContent, fileLength, t->llvmTriplePrefix);
 			if ( !result ) {
 				// <rdar://problem/8434487> LTO only supports thumbv7 not armv7
@@ -346,18 +355,13 @@ const char* Parser::fileKind(const uint8_t* p, uint64_t fileLength)
 		cpu_type_t arch = LittleEndian::get32(*((uint32_t*)(&p[16])));
 		for (const ArchInfo* t=archInfoArray; t->archName != NULL; ++t) {
 			if ( arch == t->cpuType ) {
-				 if ( t->isSubType ) {
-					if ( ::lto_module_is_object_file_in_memory_for_target(p, fileLength, t->llvmTriplePrefix) )
+				if ( ::lto_module_is_object_file_in_memory_for_target(p, fileLength, t->llvmTriplePrefix) )
 						return t->archName;
-				}
-				else {
-					return t->archName;
-				}
 			}
 		}
 		return "unknown bitcode architecture";
 	}
-	return NULL;
+	return nullptr;
 }
 
 File* Parser::parse(const uint8_t* fileContent, uint64_t fileLength, const char* path, time_t modTime, ld::File::Ordinal ordinal,
@@ -393,6 +397,9 @@ ld::relocatable::File* Parser::parseMachOFile(const uint8_t* p, size_t len, cons
 	objOpts.treateBitcodeAsData = false;
 	objOpts.usingBitcode		= options.bitcodeBundle;
 	objOpts.maxDefaultCommonAlignment = options.maxDefaultCommonAlignment;
+	objOpts.internalSDK			= options.internalSDK;
+	objOpts.forceHidden			= false;
+	objOpts.avoidMisalignedPointers  = options.avoidMisalignedPointers;
 
 	const char *object_path = path.c_str();
 	if (path.empty())
@@ -503,7 +510,7 @@ File::File(const char* pth, time_t mTime, ld::File::Ordinal ordinal, const uint8
 				default:
 					throwf("unknown scope for symbol %s in bitcode file %s", name, pth);
 			}
-			// only make atoms for non-internal symbols 
+			// only make atoms for non-internal symbols
 			if ( scope == ld::Atom::scopeTranslationUnit )
 				continue;
 			uint8_t alignment = (attr & LTO_SYMBOL_ALIGNMENT_MASK);
@@ -529,6 +536,29 @@ File::File(const char* pth, time_t mTime, ld::File::Ordinal ordinal, const uint8
 File::~File()
 {
 	this->release();
+}
+
+// this is only called when generating a text map file, to better detail where code came from
+void File::forEachLtoSymbol(void (^handler)(const char*)) const
+{
+#if LTO_API_VERSION >= 11
+	if ( lto_module_t module = ::lto_module_create_in_local_context(_content, _contentLength, _path) ) {
+		uint32_t count = ::lto_module_get_num_symbols(module);
+		for (uint32_t i=0; i < count; ++i) {
+			lto_symbol_attributes attr = lto_module_get_symbol_attribute(module, i);
+			switch ( attr & LTO_SYMBOL_DEFINITION_MASK ) {
+				case LTO_SYMBOL_DEFINITION_REGULAR:
+				case LTO_SYMBOL_DEFINITION_TENTATIVE:
+				case LTO_SYMBOL_DEFINITION_WEAK:
+					handler(::lto_module_get_symbol_name(module, i));
+					break;
+				default:
+					break;
+			}
+		}
+		::lto_module_dispose(module);
+	}
+#endif
 }
 
 bool File::mergeIntoGenerator(lto_code_gen_t generator, bool useSetModule) {
@@ -603,6 +633,13 @@ Atom::Atom(File& f, const char* nm, ld::Atom::Scope s, ld::Atom::Definition d, l
 
 void Atom::setCompiledAtom(const ld::Atom& atom)
 {
+	// rdar://78595842 (thinLTO may generated multiple weak-def implementations, we need just one)
+	if ( _compiledAtom != NULL ) {
+		if ( (_compiledAtom->combine() == ld::Atom::combineByName) && (atom.combine() == ld::Atom::combineByName) ) {
+			ld::tool::SymbolTable::markCoalescedAway(_compiledAtom);
+		}
+	}
+
 	// set delegate so virtual methods go to it
 	_compiledAtom = &atom;
 	
@@ -653,6 +690,7 @@ void Parser::ltoDiagnosticHandler(lto_codegen_diagnostic_severity_t severity, co
 /// Instruct libLTO about the list of symbols to preserve, compute deadllvmAtoms and llvmAtoms
 void Parser::setPreservedSymbols(	const std::vector<const ld::Atom*>&	allAtoms,
 									ld::Internal&						state,
+									const Options&                ldOptions,
 									const OptimizeOptions&				options,
 									CStringToAtom &deadllvmAtoms,
 									CStringToAtom &llvmAtoms,
@@ -663,7 +701,7 @@ void Parser::setPreservedSymbols(	const std::vector<const ld::Atom*>&	allAtoms,
 	// originating atom is not part of any LTO Reader. This allows optimizer to optimize an
 	// external (i.e. not originated from same .o file) reference if all originating atoms are also
 	// defined in llvm bitcode file.
-	CStringSet nonLLVMRefs;
+	ld::CStringSet nonLLVMRefs;
 	bool hasNonllvmAtoms = false;
 	for (std::vector<const ld::Atom*>::const_iterator it = allAtoms.begin(); it != allAtoms.end(); ++it) {
 		const ld::Atom* atom = *it;
@@ -685,6 +723,7 @@ void Parser::setPreservedSymbols(	const std::vector<const ld::Atom*>&	allAtoms,
 						target = state.indirectBindingTable[fit->u.bindingIndex];
 						if ( (target != NULL) && (target->contentType() == ld::Atom::typeLTOtemporary) )
 							nonLLVMRefs.insert(target->name());
+						break;
 					default:
 						break;
 				}
@@ -734,9 +773,9 @@ void Parser::setPreservedSymbols(	const std::vector<const ld::Atom*>&	allAtoms,
 	}
 
 	// tell code generator about symbols that must be preserved
-	for (CStringToAtom::iterator it = llvmAtoms.begin(); it != llvmAtoms.end(); ++it) {
-		const char* name = it->first;
-		Atom* atom = it->second;
+	for (const auto& it : llvmAtoms) {
+		const char* name = it.first;
+		Atom* atom = it.second;
 		// Include llvm Symbol in export list if it meets one of following two conditions
 		// 1 - atom scope is global (and not linkage unit).
 		// 2 - included in nonLLVMRefs set.
@@ -754,6 +793,17 @@ void Parser::setPreservedSymbols(	const std::vector<const ld::Atom*>&	allAtoms,
 			if ( logMustPreserve ) fprintf(stderr, "lto_codegen_add_must_preserve_symbol(%s) because -r mode disable LTO dead stripping\n", name);
 			::lto_codegen_add_must_preserve_symbol(generator, name);
 		}
+		else if ( options.relocatable && atom->scope() == ld::Atom::Scope::scopeLinkageUnit
+				 && ( options.keepPrivateExterns || atom->definition() == ld::Atom::Definition::definitionTentative) ) {
+			if ( logMustPreserve ) {
+				if ( options.keepPrivateExterns )
+					fprintf(stderr, "lto_codegen_add_must_preserve_symbol(%s) because it has linkage unit scope and -keep_private_externs is enabled\n", name);
+				else
+					fprintf(stderr, "lto_codegen_add_must_preserve_symbol(%s) because it has linkage unit scope and tentative definition\n", name);
+			}
+
+			::lto_codegen_add_must_preserve_symbol(generator, name);
+		}
 	}
 
 	// <rdar://problem/16165191> tell code generator to preserve initial undefines
@@ -768,6 +818,8 @@ void Parser::setPreservedSymbols(	const std::vector<const ld::Atom*>&	allAtoms,
 		::lto_codegen_set_should_embed_uselists(generator, false);
 #endif
 		if ( ! ::lto_codegen_write_merged_modules(generator, options.outputFilePath) ) {
+			// rdar://152624294 (ld -r + LTO fails to emit -dependency_info files)
+			ldOptions.writeDependencyInfo();
 			// HACK, no good way to tell linker we are all done, so just quit
 			exit(0);
 		}
@@ -918,7 +970,7 @@ std::tuple<uint8_t *, size_t> Parser::codegen(const OptimizeOptions& options,
 		strcat(tempMachoPath, ".lto.o");
 		int fd = ::open(tempMachoPath, O_CREAT | O_WRONLY | O_TRUNC, 0666);
 		if ( fd != -1) {
-			::write(fd, machOFile, machOFileLen);
+			ld::utils::write64(fd, machOFile, machOFileLen);
 			::close(fd);
 		}
 	}
@@ -927,7 +979,7 @@ std::tuple<uint8_t *, size_t> Parser::codegen(const OptimizeOptions& options,
 	if ( !object_path.empty() ) {
 		int fd = ::open(object_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
 		if ( fd != -1) {
-			::write(fd, machOFile, machOFileLen);
+			ld::utils::write64(fd, machOFile, machOFileLen);
 			::close(fd);
 		}
 		else {
@@ -974,6 +1026,7 @@ void Parser::loadMachO(ld::relocatable::File*				machoFile,
 bool Parser::optimizeLTO(const std::vector<File*>				files,
 						 const std::vector<const ld::Atom*>&	allAtoms,
 						 ld::Internal&							state,
+						 const Options&									ldOptions,
 						 const OptimizeOptions&					options,
 						 ld::File::AtomHandler&					handler,
 						 std::vector<const ld::Atom*>&			newAtoms,
@@ -1015,9 +1068,19 @@ bool Parser::optimizeLTO(const std::vector<File*>				files,
 
 	// add any -mllvm command line options
 	if ( !_s_llvmOptionsProcessed ) {
+		bool shouldUseOldDebugOptions = true;
+#if LTO_API_VERSION >= 26
+		// Only use the _array version of the function if both the header and the dylib support it.
+		// Use the old debug_options version when the dylib version is older.
+		if (lto_api_version() >= 26) {
+			shouldUseOldDebugOptions = false;
+			lto_codegen_debug_options_array(generator, options.llvmOptions->data(), options.llvmOptions->size());
+		}
+#endif
 		for (const char* opt : *options.llvmOptions) {
 			if ( logExtraOptions ) fprintf(stderr, "passing option to llvm: %s\n", opt);
-			::lto_codegen_debug_options(generator, opt);
+			if (shouldUseOldDebugOptions)
+				::lto_codegen_debug_options(generator, opt);
 		}
 		_s_llvmOptionsProcessed = true;
 	}
@@ -1028,7 +1091,7 @@ bool Parser::optimizeLTO(const std::vector<File*>				files,
 
 	// Compute the preserved symbols
 	CStringToAtom deadllvmAtoms, llvmAtoms;
-	setPreservedSymbols(allAtoms, state, options, deadllvmAtoms, llvmAtoms, generator);
+	setPreservedSymbols(allAtoms, state, ldOptions, options, deadllvmAtoms, llvmAtoms, generator);
 
 	size_t machOFileLen = 0;
 	const uint8_t* machOFile = NULL;
@@ -1066,7 +1129,7 @@ bool Parser::optimizeLTO(const std::vector<File*>				files,
 
 	// if final mach-o file has debug info, update original bitcode files to match
 	for (auto *f : files) {
-		f->setDebugInfo(machoFile->debugInfo(), machoFile->path(), machoFile->modificationTime(), machoFile->cpuSubType());
+		f->setDebugInfo(machoFile->debugInfo(), machoFile->path(), machoFile->modificationTime(), machoFile->cpuSubType(), machoFile->cpuSubTypeFlags());
 	}
 
 	return true;
@@ -1122,8 +1185,8 @@ thinlto_code_gen_t Parser::init_thinlto_codegen(const std::vector<File*>&       
 	// originating atom is not part of any LTO Reader. This allows optimizer to optimize an
 	// external (i.e. not originated from same .o file) reference if all originating atoms are also
 	// defined in llvm bitcode file.
-	CStringSet nonLLVMRefs;
-	CStringSet LLVMRefs;
+	ld::CStringSet nonLLVMRefs;
+	ld::CStringSet LLVMRefs;
 	for (std::vector<const ld::Atom*>::const_iterator it = allAtoms.begin(); it != allAtoms.end(); ++it) {
 		const ld::Atom* atom = *it;
 		const ld::Atom* target;
@@ -1159,6 +1222,7 @@ thinlto_code_gen_t Parser::init_thinlto_codegen(const std::vector<File*>&       
 						if ( logMustPreserve )
 							fprintf(stderr, "Found a reference from %s -> %s\n", atom->name(), target->name());
 					}
+					break;
 				default:
 					break;
 			}
@@ -1304,7 +1368,7 @@ bool Parser::optimizeThinLTO(const std::vector<File*>&              files,
 			state.ltoBitcodePath.push_back(tempMachoPath);
 			int fd = ::open(tempMachoPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
 			if ( fd != -1 ) {
-				::write(fd, machOFile.Buffer, machOFile.Size);
+				ld::utils::write64(fd, machOFile.Buffer, machOFile.Size);
 				::close(fd);
 			} else {
 				throwf("unable to write temporary ThinLTO output: %s", tempMachoPath.c_str());
@@ -1376,7 +1440,7 @@ bool Parser::optimizeThinLTO(const std::vector<File*>&              files,
 			tempMachoPath += ".thinlto.o";
 			int fd = ::open(tempMachoPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
 			if ( fd != -1 ) {
-				::write(fd, machOFile.Buffer, machOFile.Size);
+				ld::utils::write64(fd, machOFile.Buffer, machOFile.Size);
 				::close(fd);
 			}
 			else {
@@ -1419,7 +1483,7 @@ bool Parser::optimizeThinLTO(const std::vector<File*>&              files,
 			// if needed, save temp mach-o file to specific location
 			int fd = ::open(tmp_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
 			if ( fd != -1) {
-				::write(fd, (const uint8_t *)machOFile.Buffer, machOFile.Size);
+				ld::utils::write64(fd, (const uint8_t *)machOFile.Buffer, machOFile.Size);
 				::close(fd);
 			}
 			else {
@@ -1452,6 +1516,7 @@ bool Parser::optimizeThinLTO(const std::vector<File*>&              files,
 
 bool Parser::optimize(  const std::vector<const ld::Atom*>&	allAtoms,
 						ld::Internal&						state,
+						const Options&								ldOptions,
 						const OptimizeOptions&				options,
 						ld::File::AtomHandler&				handler,
 						std::vector<const ld::Atom*>&		newAtoms,
@@ -1487,15 +1552,27 @@ bool Parser::optimize(  const std::vector<const ld::Atom*>&	allAtoms,
 		} else {
 			theLTOFiles.push_back(file);
 		}
+		state.filesForLTO.push_back(file);
 	}
 
 	auto result =  optimizeThinLTO(theThinLTOFiles, allAtoms, state, options, handler, newAtoms, additionalUndefines) &&
-				   optimizeLTO(theLTOFiles, allAtoms, state, options, handler, newAtoms, additionalUndefines);
+				   optimizeLTO(theLTOFiles, allAtoms, state, ldOptions, options, handler, newAtoms, additionalUndefines);
 
 	// Remove InternalAtoms from ld
 	for (std::vector<File*>::iterator it=_s_files.begin(); it != _s_files.end(); ++it) {
 		(*it)->internalAtom().setCoalescedAway();
 	}
+
+	// <rdar://97955721> ld64 incorrectly coalesces ThinLTO atoms with different attributes
+	// With ThinLTO we might get multiple weak-def atoms that need to be coalesced.
+	// They're all added to the new atoms list as LTO atoms are processed, but that
+	// can cause issues in the symbol table. Depending on the name collision logic, ld64
+	// might try to use a symbol that's been coalesced already during LTO.
+	// We can instead remove all the coalesced atoms early to avoid the issue,
+	// that will also save some work for the resolver.
+	newAtoms.erase(std::remove_if(newAtoms.begin(), newAtoms.end(), [](const ld::Atom* atom) {
+			return atom->coalescedAway();
+	}), newAtoms.end());
 
 	return result;
 }
@@ -1528,19 +1605,37 @@ void Parser::AtomSyncer::doAtom(const ld::Atom& machoAtom)
 	}
 	else {
 		// an atom of this name was not in the allAtoms list the linker gave us
-		auto llvmAtom = _deadllvmAtoms.find(name);
-		if ( llvmAtom != _deadllvmAtoms.end() ) {
+		auto llvmAtomPos = _deadllvmAtoms.find(name);
+		lto::Atom* llvmAtom = nullptr;
+		const lto::File* atomFile = nullptr;
+		if ( llvmAtomPos != _deadllvmAtoms.end() ) {
+			llvmAtom = llvmAtomPos->second;
+			atomFile = (lto::File*)llvmAtom->file();
+			if ( atomFile->isThinLTO() && (machoAtom.scope() == ld::Atom::scopeTranslationUnit) ) {
+				// <rdar://problem/55067439> don't conflate static symbols in lto output with dead hidden/global symbols
+				if (log) fprintf(stderr, "AtomSyncer, static mach-o atom %p not synced to dead lto name=%s\n", &machoAtom, name);
+				llvmAtom = nullptr;
+			}
+		}
+		if ( llvmAtom != nullptr ) {
 			// this corresponding to an atom that the linker coalesced away or marked not-live
 			if ( _options.linkerDeadStripping ) {
+				// Do not lose auto-hide optimization if the atom is added back.
+				if (llvmAtom->scope() == machoAtom.scope() &&
+					llvmAtom->combine() == machoAtom.combine() &&
+					llvmAtom->autoHide() && !machoAtom.autoHide()) {
+					if (log) fprintf(stderr, "set %s to auto hide after LTO\n", name);
+					(const_cast<ld::Atom*>(&machoAtom))->setAutoHide();
+				}
 				// llvm seems to want this atom and -dead_strip is enabled, so it will be deleted if not needed, so add back
-				llvmAtom->second->setCompiledAtom(machoAtom);
+				llvmAtom->setCompiledAtom(machoAtom);
 				_newAtoms.push_back(&machoAtom);
-				if (log) fprintf(stderr, "AtomSyncer, mach-o atom %p matches dead lto atom %p but adding back (name=%s)\n", &machoAtom, llvmAtom->second, machoAtom.name());
+				if (log) fprintf(stderr, "AtomSyncer, mach-o atom %p matches dead lto atom %p but adding back (name=%s)\n", &machoAtom, llvmAtom, machoAtom.name());
 			}
 			else {
 				// Don't pass it back as a new atom
-				if (log) fprintf(stderr, "AtomSyncer, mach-o atom %p matches dead lto atom %p (name=%s)\n", &machoAtom, llvmAtom->second, machoAtom.name());
-				if ( llvmAtom->second->coalescedAway() ) {
+				if (log) fprintf(stderr, "AtomSyncer, mach-o atom %p matches dead lto atom %p (name=%s)\n", &machoAtom, llvmAtom, machoAtom.name());
+				if ( llvmAtom->coalescedAway() ) {
 					if (log) fprintf(stderr, "AtomSyncer: dead coalesced atom %s\n", machoAtom.name());
 					// <rdar://problem/28269547>
 					// We told libLTO to keep a weak atom that will replaced by an native mach-o atom.
@@ -1737,8 +1832,46 @@ bool libLTOisLoaded()
 //
 const char* archName(const uint8_t* fileContent, uint64_t fileLength)
 {
-	Mutex lock;
 	return Parser::fileKind(fileContent, fileLength);
+}
+
+//
+// used by ld to resolve runtime symbols early
+//
+// rdar://15476167 ("typeTempLTO should not make it to final linked image" when building a freestanding target)
+std::vector<std::string> softloadRuntimeSymbols(cpu_type_t arch)
+{
+	// TODO: rdar://15476167 ("typeTempLTO should not make it to final linked image" when building a freestanding target)
+	// adding all the symbols leads to a negative size impact and undefined symbols in some projects
+	bool useCompleteList;
+#if SUPPORT_ARCH_riscv32
+	useCompleteList = (arch == CPU_TYPE_RISCV32);
+#else
+	useCompleteList = false;
+#endif
+
+	if ( useCompleteList && runtime_api_version() >= 25 ) {
+		size_t  size = 0;
+		const char* const* symbols = ::lto_runtime_lib_symbols_list(&size);
+
+		if ( size != 0 ) {
+			std::vector<std::string> out;
+
+			for ( size_t i = 0; i < size; ++i ) {
+				// some of the names might be empty as LLVM reserves slots for some functions
+				// that can be configured dynamically depending on the target
+				if ( symbols[i] == nullptr ) continue;
+
+				// lto returns symbol names without the leading underscore
+				out.push_back(std::string("_") + symbols[i]);
+			}
+			return out;
+		}
+	}
+
+	// fallback to a predefined (incomplete) list if libLTO didn't provide one
+	return std::vector<std::string>{ "___udivdi3", "___udivsi3", "___divsi3", "___muldi3",
+		"___gtdf2", "___ltdf2", "_memset", "_strcpy", "___sanitize_trap" };
 }
 
 //
@@ -1746,13 +1879,14 @@ const char* archName(const uint8_t* fileContent, uint64_t fileLength)
 //
 bool optimize(  const std::vector<const ld::Atom*>&	allAtoms,
 				ld::Internal&						state,
+				const Options&								ldOptions,
 				const OptimizeOptions&				options,
 				ld::File::AtomHandler&				handler,
 				std::vector<const ld::Atom*>&		newAtoms, 
 				std::vector<const char*>&			additionalUndefines)
 { 
 	Mutex lock;
-	return Parser::optimize(allAtoms, state, options, handler, newAtoms, additionalUndefines);
+	return Parser::optimize(allAtoms, state, ldOptions, options, handler, newAtoms, additionalUndefines);
 }
 
 
@@ -1926,6 +2060,11 @@ WRAP_LTO_SYMBOL(void, lto_codegen_set_diagnostic_handler,
 WRAP_LTO_SYMBOL(lto_code_gen_t, lto_codegen_create, (void), ())
 WRAP_LTO_SYMBOL(void, lto_codegen_debug_options,
                 (lto_code_gen_t cg, const char *options), (cg, options))
+#if LTO_API_VERSION >= 26
+WRAP_LTO_SYMBOL(void, lto_codegen_debug_options_array,
+                (lto_code_gen_t cg, const char *const *options, int number),
+                (cg, options, number))
+#endif
 WRAP_LTO_SYMBOL(void, lto_codegen_dispose, (lto_code_gen_t cg), (cg))
 WRAP_LTO_SYMBOL(void, lto_codegen_set_assembler_path,
                 (lto_code_gen_t cg, const char *path), (cg, path))
@@ -1961,6 +2100,8 @@ WRAP_LTO_SYMBOL(lto_bool_t, lto_codegen_set_pic_model,
                 (lto_code_gen_t cg, lto_codegen_model model), (cg, model))
 WRAP_LTO_SYMBOL(void, lto_codegen_add_must_preserve_symbol,
                 (lto_code_gen_t cg, const char *symbol), (cg, symbol))
+WRAP_LTO_SYMBOL(const char* const*, lto_runtime_lib_symbols_list,
+                (size_t* sizeOut), (sizeOut))
 
 #undef WRAP_LTO_SYMBOL
 

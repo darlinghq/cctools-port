@@ -51,7 +51,7 @@ namespace tool {
 class OutputFile
 {
 public:
-								OutputFile(const Options& opts);
+								OutputFile(const Options& opts, ld::Internal& state);
 
 	
 	// iterates all atoms in initial files
@@ -63,20 +63,20 @@ public:
 	uint32_t					dylibToOrdinal(const ld::dylib::File*) const;
 	uint32_t					encryptedTextStartOffset()	{ return _encryptedTEXTstartOffset; }
 	uint32_t					encryptedTextEndOffset()	{ return _encryptedTEXTendOffset; }
-	int							compressedOrdinalForAtom(const ld::Atom* target);
+	int							compressedOrdinalForAtom(const ld::Atom* target) const;
 	uint64_t					fileSize() const { return _fileSize; }
 
-	static const ld::Atom*		importAliasBase(const ld::Atom* target);
-	bool						needsBind(const ld::Atom* toTarget, uint64_t* accumulator = nullptr,
+	bool						targetNeedsNoFixup(const ld::Atom* toTarget);
+	bool						needsBind(const ld::Atom*& toTarget, bool authPtr, uint64_t* accumulator = nullptr,
 										  uint64_t* inlineAddend = nullptr, uint32_t* bindOrdinal = nullptr,
-										  uint32_t* libOrdinal = nullptr, bool authenticated = false) const;
+										  uint32_t* libOrdinal = nullptr) const;
 	
 	
 	bool						usesWeakExternalSymbols;
 	bool						overridesWeakExternalSymbols;
+	bool						reExportsWeakDefSymbols;
 	bool						_noReExportedDylibs;
 	bool						pieDisabled;
-	bool						hasDataInCode;
 	ld::Internal::FinalSection*	headerAndLoadCommandsSection;
 	ld::Internal::FinalSection*	rebaseSection;
 	ld::Internal::FinalSection*	bindingSection;
@@ -95,7 +95,8 @@ public:
 	ld::Internal::FinalSection*	indirectSymbolTableSection;
 	ld::Internal::FinalSection*	threadedPageStartsSection;
 	ld::Internal::FinalSection*	chainInfoSection;
-	
+	ld::Internal::FinalSection*	codeSignatureSection;
+
 	struct RebaseInfo {
 						RebaseInfo(uint8_t t, uint64_t addr) : _type(t), _address(addr) {}
 		uint8_t			_type;
@@ -127,13 +128,15 @@ public:
 		
 		// for sorting
 		int operator<(const BindingInfo& rhs) const {
-			// sort by library, symbol, type, then address
+			// sort by library, symbol, type, flags, then address
 			if ( this->_libraryOrdinal != rhs._libraryOrdinal )
 				return  (this->_libraryOrdinal < rhs._libraryOrdinal );
 			if ( this->_symbolName != rhs._symbolName )
 				return ( strcmp(this->_symbolName, rhs._symbolName) < 0 );
 			if ( this->_type != rhs._type )
 				return  (this->_type < rhs._type );
+			if ( this->_flags != rhs._flags )
+				return  (this->_flags >= rhs._flags );
 			return  (this->_address < rhs._address );
 		}
 	};
@@ -183,8 +186,10 @@ private:
 	void						addLinkEdit(ld::Internal& state);
 	void						addPreloadLinkEdit(ld::Internal& state);
 	void						generateLinkEditInfo(ld::Internal& state);
-	void						buildSymbolTable(ld::Internal& state);
+	void						buildLinkEditOpcodes(ld::Internal& state);
+	void						partitionSymbolTable(ld::Internal& state);
 	void						writeOutputFile(ld::Internal& state);
+	void						assignSymbolIndexes(ld::Internal& state);
 	void						addSectionRelocs(ld::Internal& state, ld::Internal::FinalSection* sect,  
 												const ld::Atom* atom, ld::Fixup* fixupWithTarget, 
 												ld::Fixup* fixupWithMinusTarget, ld::Fixup* fixupWithAddend,
@@ -225,6 +230,8 @@ private:
 	void						makeRebasingInfo(ld::Internal& state);
 	void						makeBindingInfo(ld::Internal& state);
 	void						updateLINKEDITAddresses(ld::Internal& state);
+	void						encodeLINKEDIT(ld::Internal& state);
+	void						buildLINKEDITContent(ld::Internal& state);
 	void						applyFixUps(ld::Internal& state, uint64_t mhAddress, const ld::Atom*  atom, uint8_t* buffer);
 	uint64_t					addressOf(const ld::Internal& state, const ld::Fixup* fixup, const ld::Atom** target);
 	uint64_t					addressAndTarget(const ld::Internal& state, const ld::Fixup* fixup, const ld::Atom** target);
@@ -279,6 +286,11 @@ private:
 		const ld::Fixup* fixup);
 	void						rangeCheckARM64Page21(int64_t delta, ld::Internal& state, const ld::Atom* atom, 
 																							const ld::Fixup* fixup);
+#if SUPPORT_ARCH_riscv32
+	bool 						checkRISCVBranchDisplacement(int64_t displacement);
+	void						rangeCheckRISCVBranch20(int64_t delta, ld::Internal& state, const ld::Atom* atom,
+																							const ld::Fixup* fixup);
+#endif
 																							
 																							
 	uint64_t					sectionOffsetOf(const ld::Internal& state, const ld::Fixup* fixup);
@@ -316,10 +328,11 @@ private:
 	class ChainedFixupBinds
 	{
 	public:
-		void  	 ensureTarget(const ld::Atom* atom, uint64_t addend);
+		void  	 ensureTarget(const ld::Atom* atom, bool authPtr, uint64_t addend);
 		uint32_t count() const;
 		bool  	 hasLargeAddends() const;
 		bool     hasHugeAddends() const;
+		bool	 hasHugeSymbolStrings() const;
 		void	 forEachBind(void (^callback)(unsigned bindOrdinal, const ld::Atom* importAtom, uint64_t addend));
 		uint32_t ordinal(const ld::Atom* atom, uint64_t addend) const;
 		void	 setMaxRebase(uint64_t max) { _maxRebase = max; }
@@ -373,12 +386,15 @@ private:
 		  bool								_hasDynamicSymbolTable;
 		  bool								_hasLocalRelocations;
 		  bool								_hasExternalRelocations;
+		  bool								_hasRebaseRLE;
 		  bool								_hasOptimizationHints;
+		  bool								_hasCodeSignature;
 	uint64_t								_fileSize;
 	std::map<uint64_t, uint32_t>			_lazyPointerAddressToInfoOffset;
 	uint32_t								_encryptedTEXTstartOffset;
 	uint32_t								_encryptedTEXTendOffset;
 public:
+	size_t									maxLibOrdinal() const { return _dylibToOrdinal.size(); }
 	std::vector<const ld::Atom*>			_localAtoms;
 	std::vector<const ld::Atom*>			_exportedAtoms;
 	std::vector<const ld::Atom*>			_importedAtoms;
@@ -388,7 +404,6 @@ public:
 	uint32_t								_globalSymbolsCount;
 	uint32_t								_importSymbolsStartIndex;
 	uint32_t								_importSymbolsCount;
-	std::map<const ld::Atom*, uint32_t>		_atomToSymbolIndex;
 	std::vector<RebaseInfo>					_rebaseInfo;
 	std::vector<BindingInfo>				_bindingInfo;
 	std::vector<BindingInfo>				_lazyBindingInfo;
@@ -396,10 +411,10 @@ public:
 	bool									_hasUnalignedFixup = false;
 	// Note, <= 0 values are indices in to rebases, > 0 are binds.
 	std::vector<int64_t>					_threadedRebaseBindIndices;
-	std::vector<uint64_t>				 	_chainedFixupAddresses;
 	std::unordered_map<const ld::Atom*, uint32_t> _chainedFixupNoAddendBindOrdinals;
 	ChainedFixupBinds						_chainedFixupBinds;
 	std::vector<ChainedFixupSegInfo>    	_chainedFixupSegments;
+	size_t 									_importedSymbolsCount;
 #if SUPPORT_ARCH_arm64e
 	std::map<uintptr_t, std::pair<Fixup::AuthData, uint64_t>> _authenticatedFixupData;
 #endif
@@ -409,6 +424,7 @@ public:
 	class RelocationsAtomAbstract*			_sectionsRelocationsAtom;
 	class RelocationsAtomAbstract*			_localRelocsAtom;
 	class RelocationsAtomAbstract*			_externalRelocsAtom;
+	class RebaseRLEAtom*					_rebaseRLEAtom;
 	class ClassicLinkEditAtom*				_symbolTableAtom;
 	class ClassicLinkEditAtom*				_indirectSymbolTableAtom;
 	class StringPoolAtom*					_stringPoolAtom;
@@ -422,6 +438,7 @@ public:
 	class LinkEditAtom*						_dataInCodeAtom;
 	class LinkEditAtom*						_optimizationHintsAtom;
 	class LinkEditAtom*						_chainedInfoAtom;
+	class CodeSignatureAtom*				_codeSignatureAtom;
 
 };
 

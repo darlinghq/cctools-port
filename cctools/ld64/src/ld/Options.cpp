@@ -26,6 +26,7 @@
 #include <ctype.h> // ld64-port
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <mach/vm_prot.h>
 #ifdef __APPLE__ // ld64-port
 #include <sys/sysctl.h>
@@ -42,21 +43,28 @@
 #ifdef TAPI_SUPPORT
 #include <tapi/tapi.h>
 #endif /* TAPI_SUPPORT */
+#include <mach-o/dyld_priv.h>
+#if 0 // ld64-port
+#include <CoreAnalytics/CoreAnalytics.h>
+#endif
 
+#include <algorithm>
+#include <set>
 #include <vector>
 #include <map>
 #include <sstream>
+#if 0 // ld64-port
+#include <xpc/xpc.h>
+#endif
 
 #include "ld.hpp"
 #include "Options.h"
 #include "Architectures.hpp"
 #include "MachOFileAbstraction.hpp"
+#include "Mangling.h"
 #include "Snapshot.h"
 #include "macho_relocatable_file.h"
-
-
-// from FunctionNameDemangle.h
-extern "C" size_t fnd_get_demangled_name(const char *mangledName, char *outputBuffer, size_t length);
+#include "ResponseFiles.h"
 
 #define VAL(x) #x
 #define STRINGIFY(x) VAL(x)
@@ -79,12 +87,12 @@ static char crashreporterBuffer[crashreporterBufferSize];
 #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 1070 && HAVE_CRASHREPORTER_HEADER
 	#include <CrashReporterClient.h>
 	// hack until ld does not need to build on 10.6 anymore
-    struct crashreporter_annotations_t gCRAnnotations 
-        __attribute__((section("__DATA," CRASHREPORTER_ANNOTATIONS_SECTION))) 
+    struct crashreporter_annotations_t gCRAnnotations
+        __attribute__((section("__DATA," CRASHREPORTER_ANNOTATIONS_SECTION)))
         = { CRASHREPORTER_ANNOTATIONS_VERSION, 0, 0, 0, 0, 0, 0 };
 #else
 	extern "C" char* __crashreporter_info__;
-	__attribute__((used)) 
+	__attribute__((used))
 	char* __crashreporter_info__ = crashreporterBuffer;
 #endif
 
@@ -118,6 +126,7 @@ void warning(const char* format, ...)
 	}
 }
 
+__attribute__((noreturn))
 void throwf(const char* format, ...)
 {
 	va_list	list;
@@ -133,7 +142,7 @@ void throwf(const char* format, ...)
 std::vector<std::string> Options::FileInfo::lib_cli_argument() const
 {
 	// fIndirectDylib unused
-	bool special = options.fReExport || options.fLazyLoad || options.fUpward;
+	bool special = options.fReExport || options.fUpward;
 
 	if (options.fBundleLoader) {
 		if (special) throw "internal error; bundle loader cannot have these extra attributes";
@@ -142,10 +151,6 @@ std::vector<std::string> Options::FileInfo::lib_cli_argument() const
 		std::vector<std::string> args = {};
 		if (options.fReExport) {
 			args.push_back("-reexport_library");
-			args.push_back(path);
-		}
-		else if (options.fLazyLoad) {
-			args.push_back("-lazy_library");
 			args.push_back(path);
 		}
 		else if (options.fUpward) {
@@ -190,9 +195,10 @@ bool Options::FileInfo::checkFileExists(const Options& options, const char *p)
 Options::Options(int argc, const char* argv[])
 	: fOutputFile("a.out"), fArchitecture(0), fSubArchitecture(0),
 	  fFallbackArchitecture(0), fFallbackSubArchitecture(0), fArchitectureName("unknown"), fOutputKind(kDynamicExecutable),
-	  fHasPreferredSubType(false), fArchSupportsThumb2(false), fBindAtLoad(false), fKeepPrivateExterns(false),
+	  fArchThumb2Support(Thumb2Support::none), fBindAtLoad(false), fKeepPrivateExterns(false),
 	  fIgnoreOtherArchFiles(false), fErrorOnOtherArchFiles(false), fForceSubtypeAll(false),
-	  fInterposeMode(kInterposeNone), fDeadStrip(false), fNameSpace(kTwoLevelNameSpace),
+	  fInterposeMode(kInterposeNone), fDeadStrip(false), fRemoveSwiftReflectionMetadataSections(false), fRemoveDwarfUnwindSections(false),
+	  fNameSpace(kTwoLevelNameSpace),
 	  fDylibCompatVersion(0), fDylibCurrentVersion(0), fDylibInstallName(NULL), fFinalName(NULL), fEntryName(NULL),
 	  fBaseAddress(0), fMaxAddress(0xFFFFFFFFFFFFFFFFULL),
 	  fBaseWritableAddress(0),
@@ -202,34 +208,36 @@ Options::Options(int argc, const char* argv[])
 	  fClientName(NULL),
 	  fUmbrellaName(NULL), fInitFunctionName(NULL), fDotOutputFile(NULL), fExecutablePath(NULL),
 	  fBundleLoader(NULL), fDtraceScriptName(NULL), fMapPath(NULL),
-	  fDyldInstallPath("/usr/lib/dyld"), fLtoCachePath(NULL), fTempLtoObjectPath(NULL), fOverridePathlibLTO(NULL), fLtoCpu(NULL),
-	  fKextObjectsEnable(-1),fKextObjectsDirPath(NULL),fToolchainPath(NULL),fOrderFilePath(NULL),
-	  fZeroPageSize(ULLONG_MAX), fStackSize(0), fStackAddr(0), fSourceVersion(0), fSDKVersion(0), fExecutableStack(false), 
+	  fDyldInstallPath("/usr/lib/dyld"), fLtoCachePath(NULL),
+	  fLTOSoftloadRuntimeSymbols(false), fLTOSoftloadRuntimeSymbolsForceOn(false), fLTOSoftloadRuntimeSymbolsForceOff(false),
+	  fTempLtoObjectPath(NULL), fOverridePathlibLTO(NULL), fLtoCpu(NULL),
+	  fToolchainPath(NULL),fOrderFilePath(NULL),
+	  fZeroPageSize(ULLONG_MAX), fStackSize(0), fStackAddr(0), fSourceVersion(0), fSDKVersion(0), fImplicitPageZero(false), fExecutableStack(false),
 	  fNonExecutableHeap(false), fDisableNonExecutableHeap(false),
-	  fMinimumHeaderPad(32), fSegmentAlignment(LD_PAGE_SIZE),
-	  fCommonsMode(kCommonsIgnoreDylibs),  fUUIDMode(kUUIDContent), fLocalSymbolHandling(kLocalSymbolsAll), fWarnCommons(false), 
+	  fMinimumHeaderPad(32), fSegmentAlignment(LD_PAGE_SIZE), fForceAlignment(false),
+	  fCommonsMode(kCommonsIgnoreDylibs),  fUUIDMode(kUUIDContent), fLocalSymbolHandling(kLocalSymbolsAll), fWarnCommons(false),
 	  fVerbose(false), fKeepRelocations(false), fWarnStabs(false),
 	  fTraceDylibSearching(false), fPause(false), fStatistics(false), fPrintOptions(false),
 	  fSharedRegionEligible(false), fSharedRegionEligibleForceOff(false), fPrintOrderFileStatistics(false),
 	  fReadOnlyx86Stubs(false), fPositionIndependentExecutable(false), fPIEOnCommandLine(false),
 	  fDisablePositionIndependentExecutable(false), fMaxMinimumHeaderPad(false),
 	  fDeadStripDylibs(false),  fAllowTextRelocs(false), fWarnTextRelocs(false), fKextsUseStubs(false),
-	  fUsingLazyDylibLinking(false), fEncryptable(true), fEncryptableForceOn(false), fEncryptableForceOff(false),
-	  fOrderData(true), fMarkDeadStrippableDylib(false),
+	  fEncryptable(true), fEncryptableForceOn(false), fEncryptableForceOff(false),
+	  fMarkDeadStrippableDylib(false),
 	  fMakeCompressedDyldInfo(true), fMakeCompressedDyldInfoForceOff(false),
 	  fMakeThreadedStartsSection(false), fNoEHLabels(false),
 	  fAllowCpuSubtypeMismatches(false), fEnforceDylibSubtypesMatch(false),
-	  fWarnOnSwiftABIVersionMismatches(false), fUseSimplifiedDylibReExports(false),
+	  fAllowCpuSubtypeMismatchesForceOn(false), fAllowCpuSubtypeMismatchesForceOff(false),
+	  fWarnOnSwiftABIVersionMismatches(false), fWarnOnClassROSigningMismatches(false), fUseSimplifiedDylibReExports(false),
 	  fObjCABIVersion2Override(false), fObjCABIVersion1Override(false), fCanUseUpwardDylib(false),
 	  fFullyLoadArchives(false), fLoadAllObjcObjectsFromArchives(false), fFlatNamespace(false),
 	  fLinkingMainExecutable(false), fForFinalLinkedImage(false), fForStatic(false),
 	  fForDyld(false), fMakeTentativeDefinitionsReal(false), fWhyLoad(false), fRootSafe(false),
-	  fSetuidSafe(false), fImplicitlyLinkPublicDylibs(true), fAddCompactUnwindEncoding(true),
+	  fSetuidSafe(false), fSearchInSparseFrameworks(false), fImplicitlyLinkPublicDylibs(true), fAddCompactUnwindEncoding(true),
 	  fWarnCompactUnwind(false), fRemoveDwarfUnwindIfCompactExists(false),
-	  fAutoOrderInitializers(true), fOptimizeZeroFill(true), fMergeZeroFill(false), fLogObjectFiles(false),
+	  fAutoOrderInitializers(true), fOptimizeZeroFill(true), fMergeZeroFill(false),
 	  fLogAllFiles(false), fTraceDylibs(false), fTraceIndirectDylibs(false), fTraceArchives(false), fTraceEmitJSON(false),
 	  fOutputSlidable(false), fWarnWeakExports(false), fNoWeakExports(false),
-	  fObjcGcCompaction(false), fObjCGc(false), fObjCGcOnly(false), 
 	  fDemangle(false), fTLVSupport(false), 
 	  fVersionLoadCommand(false), fVersionLoadCommandForcedOn(false), 
 	  fVersionLoadCommandForcedOff(false), fForceLegacyVersionLoadCommands(false), fFunctionStartsLoadCommand(false),
@@ -246,28 +254,37 @@ Options::Options(int argc, const char* argv[])
 	  fGenerateDtraceDOF(true), fAllowBranchIslands(true), fTraceSymbolLayout(false), 
 	  fMarkAppExtensionSafe(false), fCheckAppExtensionSafe(false), fForceLoadSwiftLibs(false),
 	  fSharedRegionEncodingV2(false), fUseDataConstSegment(false),
-	  fUseDataConstSegmentForceOn(false), fUseDataConstSegmentForceOff(false), fUseTextExecSegment(false),
-	  fBundleBitcode(false), fHideSymbols(false), fVerifyBitcode(false),
+	  fUseDataConstSegmentForceOn(false), fUseDataConstSegmentForceOff(false),
+	  fConstSelectorRefs(false), fConstSelectorRefsForceOn(false), fConstSelectorRefsForceOff(false),
+      fConstClassRefs(false),
+	  fUseTextExecSegment(false), fBundleBitcode(false), fHideSymbols(false), fVerifyBitcode(false),
 	  fReverseMapUUIDRename(false), fDeDupe(true), fVerboseDeDupe(false), fMakeInitializersIntoOffsets(false),
-	  fUseLinkedListBinding(false), fMakeChainedFixups(false), fMakeChainedFixupsSection(false), fNoLazyBinding(false), fDebugVariant(false),
+	  fUseLinkedListBinding(false),  fMakeChainedFixupsForceOn(false), fMakeChainedFixupsForceOff(false), fMakeChainedFixups(false),
+	  fMakeChainedFixupsSection(false), fMakeRebaseSection(false), fNoLazyBinding(false), fDebugVariant(false),
 	  fReverseMapPath(NULL), fLTOCodegenOnly(false),
 	  fIgnoreAutoLink(false), fAllowDeadDups(false), fAllowWeakImports(true), fInitializersTreatment(Options::kInvalid),
 	  fZeroModTimeInDebugMap(false), fBitcodeKind(kBitcodeProcess),
 	  fDebugInfoStripping(kDebugInfoMinimal), fTraceOutputFile(NULL), fPlatfromVersionCmdFound(false), fInternalSDK(false),
+	  fWarnUnusedDylibs(false), fWarnUnusedDylibsForceOn(false), fWarnUnusedDylibsForceOff(false),
+	  fAdHocSign(false), fAdHocSignForceOn(false), fAdHocSignForceOff(false),
+	  fPlatformMismatchesAreWarning(false),
+	  fForceObjCRelativeMethodListsOn(false), fForceObjCRelativeMethodListsOff(false), fUseObjCRelativeMethodLists(false), fObjcSmallStubs(false), fRunHugePass(true), fForceLdClassic(false), fLdPrimeFallback(false), fOptLevel(OptimizationLevel::unspecified),
 	  fSaveTempFiles(false), fLinkSnapshot(this), fSnapshotRequested(false), fPipelineFifo(NULL),
 	  fDependencyInfoPath(NULL), fBuildContextName(NULL), fTraceFileDescriptor(-1), fMaxDefaultCommonAlign(0),
 	  fUnalignedPointerTreatment(kUnalignedPointerIgnore),
-#ifdef TAPI_SUPPORT
+#ifdef TAPI_SUPPORT // ld64-port
 	  fPreferTAPIFile(false),
 #endif
 	  fOSOPrefixPath(NULL)
 {
-	this->checkForClassic(argc, argv);
+	this->expandResponseFiles(argc, argv);
+	this->setupCrashReportInfo(argc, argv);
 	this->parsePreCommandLineEnvironmentSettings();
 	this->parse(argc, argv);
 	this->parsePostCommandLineEnvironmentSettings();
 	this->reconfigureDefaults();
 	this->checkIllegalOptionCombinations();
+
 	
 	this->addDependency(depOutputFile, fOutputFile);
 	if ( fMapPath != NULL )
@@ -297,6 +314,15 @@ const char*	Options::installPath() const
 }
 
 
+void Options::addInterpose(const char* name) const
+{
+	if ( fInterposeMode == kInterposeNone )
+		fInterposeMode = kInterposeSome;
+
+	fInterposeList.insert(name, kDisallowWildcards);
+}
+
+
 bool Options::interposable(const char* name) const
 {
 	switch ( fInterposeMode ) {
@@ -317,7 +343,7 @@ bool Options::printWhyLive(const char* symbolName) const
 }
 
 
-const char*	Options::dotOutputFile()
+const char*	Options::dotOutputFile() const
 {
 	return fDotOutputFile;
 }
@@ -378,6 +404,24 @@ bool Options::dyldLoadsOutput() const
 
 }
 
+bool Options::dyldOrKernelLoadsOutput() const
+{
+	switch ( fOutputKind ) {
+		case Options::kStaticExecutable:
+			return fKernel;
+		case Options::kPreload:
+		case Options::kObjectFile:
+			return false;
+		case Options::kDynamicExecutable:
+		case Options::kDynamicLibrary:
+		case Options::kDynamicBundle:
+		case Options::kDyld:
+		case Options::kKextBundle:
+			return true;
+	}
+
+}
+
 bool Options::keepRelocations()
 {
 	return fKeepRelocations;
@@ -426,15 +470,18 @@ bool Options::readOnlyDataSegment(const char* name) const
 
 uint32_t Options::maxSegProtection(const char* segName) const
 {
+	// allow macOS binaries to set alternate max-prot
+	if ( fArchitecture == CPU_TYPE_X86_64 ) {
+		for (const Options::SegmentProtect& info : fCustomSegmentProtections) {
+			if ( strcmp(info.name, segName) == 0 ) {
+				return info.max;
+			}
+		}
+	}
 	// i386 uses text-relocations so, need max prot to be rwx.  All others have max==init
 	if ( fArchitecture != CPU_TYPE_I386 )
 		return initialSegProtection(segName);
 
-	for(std::vector<Options::SegmentProtect>::const_iterator it = fCustomSegmentProtections.begin(); it != fCustomSegmentProtections.end(); ++it) {
-		if ( strcmp(it->name, segName) == 0 ) {
-			return it->max;
-		}
-	}
 	if ( strcmp(segName, "__PAGEZERO") == 0 ) {
 		return 0;
 	}
@@ -511,23 +558,6 @@ bool Options::segmentOrderAfterFixedAddressSegment(const char* segName) const
 	return false;
 }
 
-bool Options::hasExportedSymbolOrder()
-{
-	return (fExportSymbolsOrder.size() > 0);
-}
-
-bool Options::exportedSymbolOrder(const char* sym, unsigned int* order) const
-{
-	NameToOrder::const_iterator pos = fExportSymbolsOrder.find(sym);
-	if ( pos != fExportSymbolsOrder.end() ) {
-		*order = pos->second;
-		return true;
-	}
-	else {
-		*order = 0xFFFFFFFF;
-		return false;
-	}
-}
 
 void Options::loadSymbolOrderFile(const char* fileOfExports, NameToOrder& orderMapping)
 {
@@ -744,8 +774,7 @@ void Options::setInferredArch(cpu_type_t type, cpu_subtype_t subtype)
 			fArchitecture        = type;
 			fSubArchitecture     = subtype;
 			fArchitectureName    = t->archName;
-			fHasPreferredSubType = t->isSubType;
-			fArchSupportsThumb2  = t->supportsThumb2;
+			fArchThumb2Support   = t->thumb2Support;
 #if SUPPORT_ARCH_arm64e
 			if ( (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E) ) {
 				fSupportsAuthenticatedPointers = true;
@@ -764,19 +793,21 @@ void Options::setInferredArch(cpu_type_t type, cpu_subtype_t subtype)
 	fLinkSnapshot.recordArch(fArchitectureName);
 }
 
-void Options::setInferredPlatform(ld::Platform platform, uint32_t minOsVers)
-{
-	assert(platforms().empty());
-	fPlatforms.insert(ld::PlatformVersion(platform, minOsVers));
-
-	// only use compressed LINKEDIT for:
-	//			Mac OS X 10.6 or later
-	//			iOS 3.1 or later
-	if ( !fMakeCompressedDyldInfo && platforms().minOS(ld::version2009) && !fMakeCompressedDyldInfoForceOff )
-		fMakeCompressedDyldInfo = true;
-	// Mac OS X 10.5 and iPhoneOS 2.0 support LC_REEXPORT_DYLIB
-	if ( platforms().minOS(ld::version2008) )
-		fUseSimplifiedDylibReExports = true;
+bool Options::armFirmwareVariant() const {
+	if ( fArchitecture != CPU_TYPE_ARM )
+		return false;
+	switch ( fSubArchitecture ) {
+		case CPU_SUBTYPE_ARM_V6M:
+		case CPU_SUBTYPE_ARM_V7M:
+		case CPU_SUBTYPE_ARM_V7EM:
+		case CPU_SUBTYPE_ARM_V8M_MAIN:
+		case CPU_SUBTYPE_ARM_V8M_BASE:
+		case CPU_SUBTYPE_ARM_V8_1M_MAIN:
+			return true;
+		default:
+			break;
+	}
+	return false;
 }
 
 bool Options::armUsesZeroCostExceptions() const
@@ -793,29 +824,20 @@ void Options::selectFallbackArch(const char *arch)
 		auto delimPos = fallback.find(':');
 
 		// Check we've got a potentially valid fallback string and that it's this architecture we're falling back from.
-		if ( delimPos == std::string::npos || fallback.substr(0, delimPos) != arch )
-			return;
-
-		std::string fallbackTo = fallback.substr(delimPos + 1);
-		for (const ArchInfo *t = archInfoArray; t->archName != nullptr; ++t) {
-			if ( fallbackTo == t->archName ) {
-				fFallbackArchitecture = t->cpuType;
-				fFallbackSubArchitecture = t->cpuSubType;
+		if ( delimPos != std::string::npos && fallback.substr(0, delimPos) == arch ) {
+			std::string fallbackTo = fallback.substr(delimPos + 1);
+			for (const ArchInfo *t = archInfoArray; t->archName != nullptr; ++t) {
+				if ( fallbackTo == t->archName ) {
+					fFallbackArchitecture = t->cpuType;
+					fFallbackSubArchitecture = t->cpuSubType;
+				}
 			}
 		}
 	}
-	else {
-		// <rdar://problem/39797337> let x86_64h fallback and use x86_64 slice
-		if ( (fArchitecture == CPU_TYPE_X86_64) && (fSubArchitecture == CPU_SUBTYPE_X86_64_H) ) {
-			fFallbackArchitecture    = CPU_TYPE_X86_64;
-			fFallbackSubArchitecture = CPU_SUBTYPE_X86_ALL;
-		}
-		// cctools-port: -arch ppc750/ppc7400/ppc7450/ppc970 may use the generic ppc slice of
-		// fat files (e.g. crt1.o and libSystem from the Mac OS X 10.4 SDK only have "ppc")
-		if ( (fArchitecture == CPU_TYPE_POWERPC) && (fSubArchitecture != CPU_SUBTYPE_POWERPC_ALL) ) {
-			fFallbackArchitecture    = CPU_TYPE_POWERPC;
-			fFallbackSubArchitecture = CPU_SUBTYPE_POWERPC_ALL;
-		}
+	// <rdar://problem/39797337> let x86_64h fallback and use x86_64 slice
+	if ( fFallbackArchitecture == 0 && (fArchitecture == CPU_TYPE_X86_64) && (fSubArchitecture == CPU_SUBTYPE_X86_64_H) ) {
+		fFallbackArchitecture    = CPU_TYPE_X86_64;
+		fFallbackSubArchitecture = CPU_SUBTYPE_X86_ALL;
 	}
 }
 
@@ -842,8 +864,7 @@ void Options::parseArch(const char* arch)
 			fArchitectureName = arch;
 			fArchitecture = t->cpuType;
 			fSubArchitecture = t->cpuSubType;
-			fHasPreferredSubType = t->isSubType;
-			fArchSupportsThumb2 = t->supportsThumb2;
+			fArchThumb2Support = t->thumb2Support;
 			selectFallbackArch(arch);
 			return;
 		}
@@ -851,20 +872,50 @@ void Options::parseArch(const char* arch)
 	throwf("unknown/unsupported architecture name for: -arch %s", arch);
 }
 
-bool Options::checkForFile(const char* format, const char* dir, const char* rootName, FileInfo& result) const
+static std::string addSuffix(const std::string &path, const std::string &suffix)
 {
-	char possiblePath[strlen(dir)+strlen(rootName)+strlen(format)+8];
-	sprintf(possiblePath, format,  dir, rootName);
+	auto result = path;
+	auto lastSlashIdx = result.find_last_of('/');
+	auto lastDotIdx = result.find_last_of('.');
+	if ( lastDotIdx != std::string::npos && lastSlashIdx != std::string::npos && lastDotIdx > lastSlashIdx ) {
+		// /path/foo.dylib		_debug   =>   /path/foo_debug.dylib
+		result.insert(lastDotIdx, suffix);
+	} else if ( lastDotIdx != std::string::npos && lastSlashIdx == std::string::npos ) {
+		//  foo.dylib			_debug   =>   foo_debug.dylib
+		result.insert(lastDotIdx, suffix);
+	} else {
+		//  /path.foo/bar		_debug   =>   /path.foo/bar_debug
+		//  /path/bar			_debug   =>   /path/bar_debug
+		result.append(suffix);
+	}
+	return result;
+}
+
+bool Options::checkForFileWithSuffix(const char* possiblePath, FileInfo& result) const
+{
 	bool found = result.checkFileExists(*this, possiblePath);
 	if ( fTraceDylibSearching )
 		printf("[Logging for XBS]%sfound library: '%s'\n", (found ? " " : " not "), possiblePath);
 	return found;
 }
 
+bool Options::checkForFile(const char* format, const char* dir, const char* rootName, FileInfo& result) const
+{
+	char possiblePath[strlen(dir)+strlen(rootName)+strlen(format)+8];
+	sprintf(possiblePath, format,  dir, rootName);
+
+	for ( const char* imageSuffix : fImageSuffixes ) {
+		auto possiblePathWithSuffix = addSuffix(possiblePath, imageSuffix);
+		if ( checkForFileWithSuffix(possiblePathWithSuffix.c_str(), result) ) {
+			return true;
+		}
+	}
+	return checkForFileWithSuffix(possiblePath, result);
+}
 
 Options::FileInfo Options::findLibrary(const char* rootName, bool dylibsOnly) const
 {
-	FileInfo result;
+	FileInfo result(*this);
 	const int rootNameLen = strlen(rootName);
 	// if rootName ends in .o there is no .a vs .dylib choice
 	if ( (rootNameLen > 3) && (strcmp(&rootName[rootNameLen-2], ".o") == 0) ) {
@@ -944,6 +995,16 @@ Options::FileInfo Options::findLibrary(const char* rootName, bool dylibsOnly) co
 	throwf("library not found for -l%s", rootName);
 }
 
+LibraryOptions::ArchiveLoadMode Options::getArchiveLoadMode() const {
+	if ( fFullyLoadArchives )
+		return LibraryOptions::ArchiveLoadMode::forceLoad;
+
+	if ( fLoadAllObjcObjectsFromArchives )
+		return LibraryOptions::ArchiveLoadMode::objc;
+
+	return LibraryOptions::ArchiveLoadMode::parseObjects;
+}
+
 Options::FileInfo Options::findFramework(const char* frameworkName) const
 {
 	if ( frameworkName == NULL )
@@ -960,19 +1021,28 @@ Options::FileInfo Options::findFramework(const char* frameworkName) const
 	return findFramework(name, suffix);
 }
 
-Options::FileInfo Options::findFramework(const char* rootName, const char* suffix) const
+Options::FileInfo Options::findFramework(const char* rootName, const char* suffix, bool useCurrentVersion) const
 {
 	for (const auto* path : fFrameworkSearchPaths) {
-		auto possiblePath = std::string(path).append("/").append(rootName).append(".framework/").append(rootName);
+		auto possiblePath = std::string(path).append("/").append(rootName).append(".framework/");
+		if ( useCurrentVersion )
+			possiblePath.append("Versions/Current/");
+		possiblePath.append(rootName);
 		if ( suffix != nullptr ) {
 			char realPath[PATH_MAX];
-			// no symlink in framework to suffix variants, so follow main symlink
+			// no symlink in framework to suffix variants, so follow main symlink if any
 			if ( realpath(possiblePath.c_str(), realPath) != nullptr )
 				possiblePath = std::string(realPath).append(suffix);
+			else
+				possiblePath.append(suffix);
 		}
-        FileInfo result;
+        FileInfo result(*this);
 		if ( findFile(possiblePath, {".tbd"}, result) )
 			return result;
+	}
+	// try looking into Versions/Current
+	if ( useCurrentVersion == false && fSearchInSparseFrameworks ) {
+		return findFramework(rootName, suffix, true);
 	}
 	// try without suffix
 	if ( suffix != NULL )
@@ -986,7 +1056,7 @@ static std::string replace_extension(const std::string &path, const std::string 
 	auto result = path;
 	auto lastSlashIdx = result.find_last_of('/');
 	auto lastDotIdx = result.find_last_of('.');
-	if (lastDotIdx != std::string::npos && lastDotIdx > lastSlashIdx)
+	if ( ( lastDotIdx != std::string::npos ) && ( lastDotIdx > lastSlashIdx || lastSlashIdx == std::string::npos ) )
 		result.erase(lastDotIdx, std::string::npos);
 	if ( ext.size() > 0 && ext[0] == '.' )
 		result.append(ext);
@@ -998,21 +1068,18 @@ static std::string replace_extension(const std::string &path, const std::string 
 #ifdef TAPI_SUPPORT
 
 void Options::addTAPIInterface(tapi::LinkerInterfaceFile* interface, const char *path) const {
-#if ((TAPI_API_VERSION_MAJOR == 1 &&  TAPI_API_VERSION_MINOR >= 3) || (TAPI_API_VERSION_MAJOR > 1))
-	if (tapi::APIVersion::isAtLeast(1, 3)) {
-		for (auto &name : interface->inlinedFrameworkNames()) {
-			fTAPIFiles.emplace_back(interface, path, name.c_str());
-		}
-	}
+#if ((TAPI_API_VERSION_MAJOR == 1 &&  TAPI_API_VERSION_MINOR >= 6) || (TAPI_API_VERSION_MAJOR > 1))
+  for (auto &name : interface->inlinedFrameworkNames())
+    fTAPIFiles.emplace_back(interface, path, name.c_str());
 #endif
 }
 
 #endif /* TAPI_SUPPORT */
 
-bool Options::findFile(const std::string &path, const std::vector<std::string> &tbdExtensions, FileInfo& result) const
+bool Options::findFileWithSuffix(const std::string &path, const std::vector<std::string> &tbdExtensions, FileInfo& result) const
 {
 #ifdef TAPI_SUPPORT
-	FileInfo tbdInfo;
+	FileInfo tbdInfo(*this);
 	for ( const auto &ext : tbdExtensions ) {
 		auto newPath = replace_extension(path, ext);
 		bool found = tbdInfo.checkFileExists(*this, newPath.c_str());
@@ -1023,7 +1090,7 @@ bool Options::findFile(const std::string &path, const std::vector<std::string> &
 	}
 #endif
 
-	FileInfo dylibInfo;
+	FileInfo dylibInfo(*this);
 	{
 		bool found = dylibInfo.checkFileExists(*this, path.c_str());
 		if ( fTraceDylibSearching )
@@ -1043,23 +1110,22 @@ bool Options::findFile(const std::string &path, const std::vector<std::string> &
 	}
 	// There are both - a text-based stub file and a dynamic library file.
 	else if ( !tbdInfo.missing() && !dylibInfo.missing() ) {
-		// Check if we should prefer the text-based stub file (env var).
+		// Check if we should prefer the text-based stub file (env var or in B&I).
 		if (fPreferTAPIFile) {
 			result = tbdInfo;
-		}
-		// Check if we should prefer the text-based stub file (installapi).
-		else if (tapi::LinkerInterfaceFile::shouldPreferTextBasedStubFile(tbdInfo.path)) {
+		// Check if provided path points directly to the TBD file.
+		} else if (path == tbdInfo.path) {
+			result = tbdInfo;
+		// Use the TBD whenever its not from a locally installed SDK.
+		} else if (strstr(tbdInfo.path, ".sdk/") == NULL ) {
 			result = tbdInfo;
 		}
-		// If the files are still in sync we can use and should use the text-based stub file.
-		else if (tapi::LinkerInterfaceFile::areEquivalent(tbdInfo.path, dylibInfo.path)) {
-			result = tbdInfo;
-		}
-		// Otherwise issue a warning and fall-back to the dynamic library file.
+		// Otherwise fall-back to the dynamic library file.
 		else {
-			// <rdar://problem/48850374> Suppress warnings about iOSHostAdditions until mastering is fixed (rdar://46486148)
-			if ( strstr(tbdInfo.path, "/SDKs/iOSHostAdditions") == NULL )
-				warning("text-based stub file %s and library file %s are out of sync. Falling back to library file for linking.", tbdInfo.path, dylibInfo.path);
+			// rdar://102474464 (Xcode.Internal.sdk should remove binary dylibs and introduce tbd post processing to replace them)
+			if ( strstr(tbdInfo.path, "/SDKs/Xcode.Internal") == NULL )
+				warning("text-based stub file %s and library file %s unexpectedly found. Falling back to library file for linking.", tbdInfo.path, dylibInfo.path);
+			
 			result = dylibInfo;
 		}
 	} else {
@@ -1071,6 +1137,17 @@ bool Options::findFile(const std::string &path, const std::vector<std::string> &
 #endif
 }
 
+
+bool Options::findFile(const std::string &path, const std::vector<std::string> &tbdExtensions, FileInfo& result) const
+{
+	for ( const char* imageSuffix : fImageSuffixes ) {
+		auto pathWithSuffix = addSuffix(path, imageSuffix);
+		if ( findFileWithSuffix(pathWithSuffix, tbdExtensions, result) ) {
+			return true;
+		}
+	}
+	return findFileWithSuffix(path, tbdExtensions, result);
+}
 
 static bool startsWith(const std::string& str, const std::string& prefix)
 {
@@ -1088,10 +1165,12 @@ static std::string getDirPath(const std::string& path)
 
 Options::FileInfo Options::findFile(const std::string &path, const ld::dylib::File* fromDylib) const
 {
-	FileInfo result;
+	FileInfo result(*this);
 
 	// if absolute path and not a .o file, then use SDK prefix
-	if ( (path[0] == '/') && (strcmp(&path[path.size()-2], ".o") != 0) ) {
+	bool pathIsObjectFile    = (strcmp(&path[path.size()-2], ".o") == 0);
+	bool pathIsStaticLibrary = (strcmp(&path[path.size()-2], ".a") == 0);
+	if ( (path[0] == '/') && !pathIsObjectFile ) {
 		for (const auto* sdkPathDir : fSDKPaths) {
 			auto possiblePath = std::string(sdkPathDir) + path;
 			if ( findFile(possiblePath, {".tbd"}, result) )
@@ -1139,15 +1218,22 @@ Options::FileInfo Options::findFile(const std::string &path, const ld::dylib::Fi
 	// find inlined TBD file before raw path.
 	// rdar://problem/35864452
 	if (hasInlinedTAPIFile(path)) {
-		FileInfo inlinedFile(path.c_str());
+		FileInfo inlinedFile(*this, path.c_str());
 		inlinedFile.isInlined = true;
 		return inlinedFile;
 	}
 #endif /* TAPI_SUPPORT */
 
 	// try raw path
-	if ( findFile(path, {".tbd"}, result) )
-		return result;
+	if ( pathIsObjectFile || pathIsStaticLibrary ) {
+		// don't look for .tbd files for .o or .a files
+		if ( findFile(path, { }, result) )
+			return result;
+	}
+	else {
+		if ( findFile(path, {".tbd"}, result) )
+			return result;
+	}
 
 	// not found
 	throwf("file not found: %s", path.c_str());
@@ -1165,7 +1251,7 @@ bool Options::hasInlinedTAPIFile(const std::string &path) const {
 
 tapi::LinkerInterfaceFile* Options::findTAPIFile(const std::string &path) const
 {
-#if ((TAPI_API_VERSION_MAJOR == 1 &&  TAPI_API_VERSION_MINOR >= 3) || (TAPI_API_VERSION_MAJOR > 1))
+#if ((TAPI_API_VERSION_MAJOR == 1 &&  TAPI_API_VERSION_MINOR >= 6) || (TAPI_API_VERSION_MAJOR > 1))
 	tapi::LinkerInterfaceFile* interface = nullptr;
 	std::string TBDPath;
 	
@@ -1225,7 +1311,7 @@ tapi::LinkerInterfaceFile* Options::findTAPIFile(const std::string &path) const
 // search for indirect dylib first using -F and -L paths first
 Options::FileInfo Options::findIndirectDylib(const std::string& installName, const ld::dylib::File* fromDylib) const
 {
-	FileInfo result;
+	FileInfo result(*this);
 
 	auto lastSlashPos = installName.find_last_of('/');
 	auto pos = ( lastSlashPos != std::string::npos ) ? lastSlashPos + 1 : 0;
@@ -1293,7 +1379,8 @@ void Options::loadFileList(const char* fileOfPaths, ld::File::Ordinal baseOrdina
 			if ( file == NULL )
 				throwf("-filelist file '%s' could not be opened, errno=%d (%s)\n", realFileOfPaths, errno, strerror(errno));
 			this->addDependency(Options::depFileList, realFileOfPaths);
-		}
+		} else
+			this->addDependency(Options::depFileList, fileOfPaths);
 	}
 	else {
 		file = fopen(fileOfPaths, "r");
@@ -1315,7 +1402,7 @@ void Options::loadFileList(const char* fileOfPaths, ld::File::Ordinal baseOrdina
 			strcat(builtPath, "/");
 			strcat(builtPath, path);
            if (fPipelineFifo != NULL) {
-			   FileInfo info = FileInfo(builtPath);
+			   FileInfo info = FileInfo(*this, builtPath);
 			   info.ordinal = previousOrdinal.nextFileListOrdinal();
 			   previousOrdinal = info.ordinal;
 			   info.fromFileList = true;
@@ -1330,7 +1417,7 @@ void Options::loadFileList(const char* fileOfPaths, ld::File::Ordinal baseOrdina
 		}
 		else {
            if (fPipelineFifo != NULL) {
-			   FileInfo info = FileInfo(path);
+			   FileInfo info = FileInfo(*this, path);
 			   info.ordinal = previousOrdinal.nextFileListOrdinal();
 			   previousOrdinal = info.ordinal;
 			   info.fromFileList = true;
@@ -1364,9 +1451,9 @@ bool Options::SetWithWildcards::hasWildCards(const char* symbol)
 	return ( strpbrk(symbol, "*?[") != NULL );
 }
 
-void Options::SetWithWildcards::insert(const char* symbol)
+void Options::SetWithWildcards::insert(const char* symbol, SymbolMatchingMode match_mode)
 {
-	if ( hasWildCards(symbol) )
+	if ( match_mode == kAllowWildcards && hasWildCards(symbol) )
 		fWildCard.push_back(symbol);
 	else
 		fRegular.insert(symbol);
@@ -1412,24 +1499,6 @@ bool Options::SetWithWildcards::containsNonWildcard(const char* symbol) const
 	return ( fRegular.find(symbol) != fRegular.end() );
 }
 
-
-std::vector<const char*> Options::exportsData() const
-{
-	return fExportSymbols.data();
-}
-
-
-std::vector<const char*> Options::SetWithWildcards::data() const
-{
-	std::vector<const char*> data;
-	for (NameSet::const_iterator it=regularBegin(); it != regularEnd(); ++it) { // ld64-port: NameSet::iterator -> NameSet::const_iterator
-		data.push_back(*it);
-	}
-	for (std::vector<const char*>::const_iterator it=fWildCard.begin(); it != fWildCard.end(); ++it) {
-		data.push_back(*it);
-	}
-	return data;
-}
 
 bool Options::SetWithWildcards::inCharRange(const char*& p, unsigned char c) const
 {
@@ -1493,7 +1562,7 @@ bool Options::SetWithWildcards::wildCardMatch(const char* pattern, const char* s
 }
 
 
-void Options::loadExportFile(const char* fileOfExports, const char* option, SetWithWildcards& set)
+void Options::loadExportFile(const char* fileOfExports, const char* option, SetWithWildcards& set, SymbolMatchingMode match_mode)
 {
 	if ( fileOfExports == NULL )
 		throwf("missing file after %s", option);
@@ -1538,7 +1607,7 @@ void Options::loadExportFile(const char* fileOfExports, const char* option, SetW
 					*last = '\0';
 					--last;
 				}
-				set.insert(symbolStart);
+				set.insert(symbolStart, match_mode);
 				symbolStart = NULL;
 				state = lineStart;
 			}
@@ -1561,7 +1630,7 @@ void Options::loadExportFile(const char* fileOfExports, const char* option, SetW
 			*last = '\0';
 			--last;
 		}
-		set.insert(temp);
+		set.insert(temp, match_mode);
 	}
 
 	// Note: we do not free() the malloc buffer, because the strings are used by the export-set hash table
@@ -1762,7 +1831,7 @@ uint32_t Options::parseProtection(const char* prot)
 			case '-':
 				break;
 			default:
-				throwf("unknown -segprot lettter in %s", prot);
+				throwf("unknown -segprot letter in %s", prot);
 		}
 	}
 	return result;
@@ -2087,21 +2156,31 @@ void Options::addSection(const char* segment, const char* section, const char* p
 		section = tmp;
 	}
 
-	// read in whole file
-	int fd = ::open(path, O_RDONLY, 0);
-	if ( fd == -1 )
-		throwf("can't open -sectcreate file: %s", path);
-	struct stat stat_buf;
-	::fstat(fd, &stat_buf);
-	char* p = (char*)malloc(stat_buf.st_size);
-	if ( p == NULL )
-		throwf("can't process -sectcreate file: %s", path);
-	if ( read(fd, p, stat_buf.st_size) != stat_buf.st_size )
-		throwf("can't read -sectcreate file: %s", path);
-	::close(fd);
+	uint64_t size = 0;
+	uint8_t* p = nullptr;
+
+	// path == NULL is to support -add_empty_section
+	// <rdar://problem/69661283>
+	if ( path != NULL ) {
+		// read in whole file
+		int fd = ::open(path, O_RDONLY, 0);
+		if ( fd == -1 )
+			throwf("can't open -sectcreate file: %s", path);
+		struct stat stat_buf;
+		::fstat(fd, &stat_buf);
+
+		size = stat_buf.st_size;
+		// <rdar://problem/69643083> ld fails mapping if the file passed is `/dev/null`
+		if ( stat_buf.st_size > 0 ) {
+			p = (uint8_t*)::mmap(NULL, size, PROT_READ, MAP_FILE | MAP_PRIVATE, fd, 0);
+			if ( p == MAP_FAILED )
+				throwf("can't read -sectcreate file: %s, errno=%d", path, errno);
+		}
+		::close(fd);
+	}
 
 	// record section to create
-	ExtraSection info = { segment, section, path, (uint8_t*)p, (uint64_t)stat_buf.st_size };
+	ExtraSection info = { segment, section, path, p, size };
 	fExtraSections.push_back(info);
 }
 
@@ -2143,7 +2222,7 @@ void Options::addSegmentRename(const char* srcSegment, const char* dstSegment)
 
 
 void Options::addSymbolMove(const char* dstSegment, const char* symbolList,
-							std::vector<SymbolsMove>& list, const char* optionName)
+							std::vector<SymbolsMove>& list, const char* optionName, SymbolMatchingMode match_mode)
 {
 	if ( strlen(dstSegment) > 16 )
 		throwf("%s segment name max 16 chars", optionName);
@@ -2152,14 +2231,16 @@ void Options::addSymbolMove(const char* dstSegment, const char* symbolList,
 	list.push_back(tmp);
 	SymbolsMove& info = list.back();
 	info.toSegment = dstSegment;
-	loadExportFile(symbolList, optionName, info.symbols);
+	loadExportFile(symbolList, optionName, info.symbols, match_mode);
 }
 		
-bool Options::moveRwSymbol(const char* symName, const char* filePath, const char*& seg, bool& wildCardMatch) const
+bool Options::moveRwSymbol(const std::string_view symName, const char* filePath, const char*& seg, bool& wildCardMatch) const
 {
+	auto nameStr = std::string(symName);
+	auto *name = nameStr.c_str();
 	for (std::vector<SymbolsMove>::const_iterator it=fSymbolsMovesData.begin(); it != fSymbolsMovesData.end(); ++it) {
 		const SymbolsMove& info = *it;
-		if ( info.symbols.containsWithPrefix(symName, filePath, wildCardMatch)) {
+		if ( info.symbols.containsWithPrefix(name, filePath, wildCardMatch)) {
 			seg  = info.toSegment;
 			return true;
 		}
@@ -2177,11 +2258,13 @@ bool Options::moveAXMethodList(const char* className) const
 	return false;
 }
 
-bool Options::moveRoSymbol(const char* symName, const char* filePath, const char*& seg, bool& wildCardMatch) const
+bool Options::moveRoSymbol(const std::string_view symName, const char* filePath, const char*& seg, bool& wildCardMatch) const
 {
+	auto nameStr = std::string(symName);
+	auto *name = nameStr.c_str();
 	for (std::vector<SymbolsMove>::const_iterator it=fSymbolsMovesCode.begin(); it != fSymbolsMovesCode.end(); ++it) {
 		const SymbolsMove& info = *it;
-		if ( info.symbols.containsWithPrefix(symName, filePath, wildCardMatch)) {
+		if ( info.symbols.containsWithPrefix(name, filePath, wildCardMatch)) {
 			seg  = info.toSegment;
 			return true;
 		}
@@ -2215,21 +2298,22 @@ void Options::addSectionAlignment(const char* segment, const char* section, cons
 			segment, section, 1 << alignment);
 	}
 
-	SectionAlignment info = { segment, section, alignment };
+	SectionAlignment info = { segment, section, alignmentStr, alignment };
 	fSectionAlignments.push_back(info);
 }
 
 void Options::addLibrary(const FileInfo& info)
 {
 	// if this library has already been added, don't add again (archives are automatically repeatedly searched)
-	for (std::vector<Options::FileInfo>::iterator fit = fInputFiles.begin(); fit != fInputFiles.end(); fit++) {
-		if ( strcmp(info.path, fit->path) == 0 ) {
+	for (FileInfo& otherInfo : fInputFiles) {
+		if ( strcmp(info.path, otherInfo.path) == 0 ) {
 			// if dylib is specified again but weak, record that it should be weak
 			if ( info.options.fWeakImport )
-				fit->options.fWeakImport = true;
+				otherInfo.options.fWeakImport = true;
 			return;
 		}
 	}
+
 	// add to list
 	fInputFiles.push_back(info);
 }
@@ -2255,7 +2339,10 @@ std::string Options::getVersionString32(uint32_t ver) const
 	unsigned minorVersion = (ver >> 8) & 0xFF;
 	unsigned majorVersion = (ver >> 16) & 0xFF;
 	std::stringstream versionString;
-	versionString << majorVersion << "." << minorVersion << "." << microVersion;
+	if ( microVersion == 0 )
+		versionString << majorVersion << "." << minorVersion;
+	else
+		versionString << majorVersion << "." << minorVersion << "." << microVersion;
 	return versionString.str();
 }
 
@@ -2393,13 +2480,13 @@ std::vector<std::string> Options::writeBitcodeLinkOptions() const
 	// Platform is allowed to be unknown for "ld -r".
 
 	platforms().forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool &stop) {
-		std::string printName = platformInfo(platform).printName;
-		std::transform(printName.begin(), printName.end(), printName.begin(), [](unsigned char c) -> unsigned char {
+		std::string platName = nameFromPlatform(platform);
+		std::transform(platName.begin(), platName.end(), platName.begin(), [](unsigned char c) -> unsigned char {
 			if (c == ' ') return '-';
 			return std::tolower(c);
 		});
 		linkCommand.push_back("-platform_version");
-		linkCommand.push_back(platformInfo(platform).printName);
+		linkCommand.push_back(platName.c_str());
 		linkCommand.push_back(getVersionString32(minVersion));
 		linkCommand.push_back(getVersionString32(sdkVersion));
 	});
@@ -2433,6 +2520,8 @@ std::vector<std::string> Options::writeBitcodeLinkOptions() const
 	}
 	if ( fDeadStrip )
 		linkCommand.push_back("-dead_strip");
+	if ( fRemoveSwiftReflectionMetadataSections )
+		linkCommand.push_back("-remove_swift_reflection_metadata_sections");
 	if ( fExportDynamic )
 		linkCommand.push_back("-export_dynamic");
 	if ( fMarkAppExtensionSafe && fCheckAppExtensionSafe )
@@ -2445,6 +2534,10 @@ std::vector<std::string> Options::writeBitcodeLinkOptions() const
 		linkCommand.push_back(getVersionString64(fSourceVersion));
 	}
 
+	for (const SectionAlignment &sectalign : fSectionAlignments)
+		for (const char *arg : {"-sectalign", sectalign.segmentName, sectalign.sectionName, sectalign.alignmentStr})
+			linkCommand.push_back(arg);
+
 	// linker flag added by swift driver
 	// rdar://problem/20108072
 	if ( !fObjcCategoryMerging )
@@ -2453,10 +2546,12 @@ std::vector<std::string> Options::writeBitcodeLinkOptions() const
 	return linkCommand;
 }
 
-const char* Options::checkForNullArgument(const char* argument_name, const char* arg) const
+const char* Options::checkForNullArgument(const char* argument_name, const char* arg, bool allowDashArg) const
 {
 	if ( arg == NULL )
 		throwf("missing argument for %s", argument_name);
+	if ( !allowDashArg && (arg[0] == '-') )
+		warning("argument missing after %s", argument_name);
 	return arg;
 }
 
@@ -2479,29 +2574,28 @@ static const ld::PlatformInfo* isPlatformOption(const char* arg)
 	return result;
 }
 
-static const ld::PlatformInfo* isPlatformName(const char* arg)
+static const char* removeDoubleSlash(const char* path)
 {
-	__block const ld::PlatformInfo* result = nullptr;
-	char *end = nullptr;
-	ld::Platform platformNumber = (ld::Platform)strtol(arg, &end, 10);
-	forEachSupportedPlatform(^(const ld::PlatformInfo& info, bool& stop) {
-		if (*end == 0 && platformNumber == info.platform) {
-			result = &info;
-			stop = true;
-			return;
-		}
-		auto normalizedStringComp = [](char c1, char c2){
-			return (c1 == c2 || std::toupper(c1) == std::toupper(c2)
-					|| (c1 == ' ' && c2 == '-') || (c1 == '-' && c2 == ' '));
-		};
-		if (strlen(arg) != strlen(info.printName)) return;
-		if (!std::equal(&arg[0], &arg[strlen(arg)], &info.printName[0], normalizedStringComp)) return;
-		result = &info;
-		stop = true;
-	});
-	return result;
-}
+	if ( strstr(path, "//") == nullptr )
+		return path;
 
+	char fixedPath[strlen(path)+1];
+	char* t = fixedPath;
+	bool lastWasSlash = false;
+	for (const char* s=path; *s != '\0'; ++s) {
+		if ( *s == '/' ) {
+			if ( !lastWasSlash )
+				*t++ = *s;
+			lastWasSlash = true;
+		}
+		else {
+			*t++ = *s;
+			lastWasSlash = false;
+		}
+	}
+	*t = '\0';
+	return strdup(fixedPath);
+}
 
 //
 // Process all command line arguments.
@@ -2525,6 +2619,9 @@ void Options::parse(int argc, const char* argv[])
 	// reduce re-allocations
 	fInputFiles.reserve(32);
 
+	// ignore duplicate rpaths
+	std::set<std::string> seen_rpaths;
+
 	// pass two parse all other options
 	for(int i=1; i < argc; ++i) {
 		const char* arg = argv[i];
@@ -2540,7 +2637,8 @@ void Options::parse(int argc, const char* argv[])
 				fprintf (stderr, "[Logging ld64 options]\t%s\n", arg);
 
 			// grandfather in old arg name
-			if ( strcmp(arg, "-iphoneos_version_min") == 0 )
+			// ld64-port: added -aspen_version_min
+			if ( strcmp(arg, "-iphoneos_version_min") == 0 || strcmp(arg, "-aspen_version_min") == 0 )
 				arg = "-ios_version_min";
 
 			if ( strcmp(arg, "-macosx_version_min") == 0 )
@@ -2606,27 +2704,50 @@ void Options::parse(int argc, const char* argv[])
 				fOutputKind = kKextBundle;
 				cannotBeUsedWithBitcode(arg);
 			}
+			else if ( strcmp(arg, "-kernel") == 0 ) {
+				fKernel = true;
+			}
 			else if ( strcmp(arg, "-kext_objects_dir") == 0 ) {
-				fKextObjectsDirPath = argv[++i];
-				if ( fKextObjectsDirPath == NULL )
-					throw "missing argument to -kext_objects_dir";
-				fKextObjectsEnable = 1;
+				warnObsolete(arg);
+				++i;
 			}
 			else if ( strcmp(arg, "-no_kext_objects") == 0 ) {
-				fKextObjectsEnable = 0;
+				warnObsolete(arg);
 			}
 			else if ( strcmp(arg, "-o") == 0 ) {
 				snapshotArgCount = 0;
 				fOutputFile = checkForNullArgument(arg, argv[++i]);
 				fLinkSnapshot.setOutputPath(fOutputFile);
+				// If the file exists, and it's a directory, throw an error.
+				struct stat statbuf;
+				int ret = ::stat(fOutputFile, &statbuf);
+				if ( ret == 0 && S_ISDIR(statbuf.st_mode) ) {
+					throwf("can't write output file to '%s' because that path is a directory",
+						   fOutputFile);
+				}
+			}
+			else if ( strcmp(arg, "-ld_classic") == 0 ) {
+				// force use of ld-classic - nothing to do, because ld is the driver now
+				fForceLdClassic = true;
+			}
+			else if ( strcmp(arg, "-fallback_ldprime") == 0 ) {
+				fLdPrimeFallback = true;
+			}
+			else if ( strcmp(arg, "-ld64") == 0 ) {
+				// force use of ld-classic - nothing to do, because ld is the driver now
+				warning("-ld64 is deprecated, use -ld_classic instead");
+			}
+			else if ( strcmp(arg, "-no_warn_duplicate_libraries") == 0 ) {
+				// there're no duplicate library warnings in ld64, nothing to do
+			}
+			else if ( strcmp(arg, "-warn_duplicate_libraries") == 0 ) {
+				// there're no duplicate library warnings in ld64, nothing to do
 			}
 			else if ( strncmp(arg, "-lazy-l", 7) == 0 ) {
                 snapshotArgCount = 0;
 				FileInfo info = findLibrary(&arg[7], true);
-				info.options.fLazyLoad = false;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
 				addLibrary(info);
-				fUsingLazyDylibLinking = false;
 				cannotBeUsedWithBitcode(arg);
 				warning("-lazy-l is deprecated, changing to regular link");
 			}
@@ -2635,6 +2756,12 @@ void Options::parse(int argc, const char* argv[])
 				fOverridePathlibLTO = argv[++i];
 				if ( fOverridePathlibLTO == NULL )
 					throw "missing argument to -lto_library";
+			}
+			else if ( strcmp(arg, "-lto_softload_runtime_symbols") == 0 ) {
+				fLTOSoftloadRuntimeSymbolsForceOn = true;
+			}
+			else if ( strcmp(arg, "-no_lto_softload_runtime_symbols") == 0 ) {
+				fLTOSoftloadRuntimeSymbolsForceOff = true;
 			}
 			else if ( strcmp(arg, "-cache_path_lto") == 0 ) {
 				fLtoCachePath = argv[++i];
@@ -2671,19 +2798,61 @@ void Options::parse(int argc, const char* argv[])
 				if (fLtoMaxCacheSize > 100)
 					throw "Expect a value between 0 and 100 for -max_relative_cache_size_lto";
 			}
-			else if ( (arg[1] == 'l') && (strncmp(arg,"-lazy_",6) !=0) ) {
+			else if ( (arg[1] == 'l') && (strncmp(arg,"-lazy_",6) != 0)  && (strcmp(arg,"-load_hidden") != 0) ) {
                 snapshotArgCount = 0;
-				FileInfo info = findLibrary(&arg[2]);
-				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
-				addLibrary(info);
+                try {
+					FileInfo info(*this);
+					// <rdar://problem/73698029> Make -l accept a space before the argument
+					if (arg[2] == '\0') {
+						if (i + 1 >= argc) {
+							throw "missing -l argument";
+						}
+						info = findLibrary(argv[++i]);
+					}
+					else {
+						info = findLibrary(&arg[2]);
+					}
+					info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
+					addLibrary(info);
+				}
+				catch (const char* message) {
+					// see if this is a Csu .o file only need for when targeting old OS versions
+					__block bool 					isPreMinOS = false;
+					__block ld::Platform 			thisPlatform = ld::Platform::unknown;
+					__block uint32_t				thisPlatformMinOS = 0;
+					fPlatforms.forEach(^(ld::Platform aPlatform, uint32_t minVersion, uint32_t sdkVersion, bool& stop) {
+						const ld::PlatformInfo& info = platformInfo(aPlatform);
+						if ( minVersion < info.minimumOsVersion ) {
+							isPreMinOS 		  = true;
+							thisPlatform 	  = aPlatform;
+							thisPlatformMinOS = info.minimumOsVersion;
+						}
+					});
+					if ( !isPreMinOS )
+						throw;
+					if ( strncmp(arg, "-l", 2) != 0 )
+						throw;
+					if ( strncmp(&arg[strlen(arg)-2], ".o", 2) != 0 )
+						throw;
+					// throw away this .o and use newer min OS vers
+					warning("Csu support file %s not found, changing to target %s %s where it is not needed",
+							arg, nameFromPlatform(thisPlatform), getVersionString32(thisPlatformMinOS).c_str());
+					fPlatforms.updateMinVersion(thisPlatform, thisPlatformMinOS);
+				}
 			}
 			// This causes a dylib to be weakly bound at
 			// link time.  This corresponds to weak_import.
 			else if ( strncmp(arg, "-weak-l", 7) == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
+				snapshotArgCount = 0;
 				FileInfo info = findLibrary(&arg[7]);
 				info.options.fWeakImport = true;
+				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
+				addLibrary(info);
+			}
+			else if ( strncmp(arg, "-needed-l", 9) == 0 ) {
+				snapshotArgCount = 0;
+				FileInfo info = findLibrary(&arg[9]);
+				info.options.fNeeded = true;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
 				addLibrary(info);
 			}
@@ -2703,25 +2872,38 @@ void Options::parse(int argc, const char* argv[])
 			// in the namespace to be flat.
 			// ??? Deprecate
 			else if ( strcmp(arg, "-force_flat_namespace") == 0 ) {
+				warning("-force_flat_namespace is no longer supported, using -flat_namespace instead");
 				fNameSpace = kForceFlatNameSpace;
 				cannotBeUsedWithBitcode(arg);
 			}
-			// Similar to --whole-archive.
 			else if ( strcmp(arg, "-all_load") == 0 ) {
-				fFullyLoadArchives = true;
+				// previously handled by buildSearchPaths()
 			}
 			else if ( strcmp(arg, "-noall_load") == 0) {
 				warnObsolete(arg);
 			}
-			// Similar to -all_load
 			else if ( strcmp(arg, "-ObjC") == 0 ) {
-				fLoadAllObjcObjectsFromArchives = true;
+				// previously handled by buildSearchPaths()
 			}
 			// Similar to -all_load, but for the following archive only.
 			else if ( strcmp(arg, "-force_load") == 0 ) {
 				const char* path = checkForNullArgument(arg, argv[++i]);
 				FileInfo info = findFile(path);
-				info.options.fForceLoad = true;
+				info.options.fStaticLibMode = LibraryOptions::ArchiveLoadMode::forceLoad;
+				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
+				addLibrary(info);
+			}
+			else if ( strcmp(arg, "-load_hidden") == 0 ) {
+				const char* path = checkForNullArgument(arg, argv[++i]);
+				FileInfo info = findFile(path);
+				info.options.fLoadHidden = true;
+				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
+				addLibrary(info);
+			}
+			else if ( strncmp(arg, "-hidden-l", 9) == 0 ) {
+				snapshotArgCount = 0;
+				FileInfo info = findLibrary(&arg[9]);
+				info.options.fLoadHidden = true;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
 				addLibrary(info);
 			}
@@ -2765,13 +2947,23 @@ void Options::parse(int argc, const char* argv[])
 				addSection(argv[i+1], argv[i+2], argv[i+3]);
 				i += 3;
 			}
+			else if ( (strcmp(arg, "-add_empty_section") == 0) ) {
+				if ( (argv[i+1]==NULL) || (argv[i+2]==NULL) )
+					throw "-add_empty_section missing <segment> <section>";
+				snapshotFileArgIndex = 2;
+				addSection(argv[i+1], argv[i+2], NULL);
+				i += 2;
+			}
 			// Since we have a full path in binary/library names we need to be able to override it.
 			else if ( (strcmp(arg, "-dylib_install_name") == 0)
 					  || (strcmp(arg, "-dylinker_install_name") == 0)
 					  || (strcmp(arg, "-install_name") == 0)) {
-				fDylibInstallName = argv[++i];
-                if ( fDylibInstallName == NULL )
+				const char* installName = argv[++i];
+                if ( installName == nullptr )
 					throw "-install_name missing <path>";
+				fDylibInstallName = removeDoubleSlash(installName);
+				if ( fDylibInstallName != installName )
+					warning("double slash removed from -install_name (%s)", installName);
 			}
 			// Sets the base address of the output.
 			else if ( (strcmp(arg, "-seg1addr") == 0) || (strcmp(arg, "-image_base") == 0) ) {
@@ -2803,26 +2995,12 @@ void Options::parse(int argc, const char* argv[])
 				fKeepPrivateExterns = true;
 			}
 			else if ( strcmp(arg, "-final_output") == 0 ) {
-				fFinalName = argv[++i];
+				const char* name = argv[++i];
+				if ( name == NULL )
+					throw "-final_output missing <name>";
+
 				// some projects end up with double slash in -final_output path
-				if ( strstr(fFinalName, "//") != NULL ) {
-					char fixedPath[strlen(fFinalName)+1];
-					char* t = fixedPath;
-					bool lastWasSlash = false;
-					for (const char* s=fFinalName; *s != '\0'; ++s) {
-						if ( *s == '/' ) {
-							if ( !lastWasSlash )
-								*t++ = *s;
-							lastWasSlash = true;
-						}
-						else {
-							*t++ = *s;
-							lastWasSlash = false;
-						}
-					}
-					*t = '\0';
-					fFinalName = strdup(fixedPath);
-				}
+				fFinalName = removeDoubleSlash(name);
 			}
 			// Ensure that all calls to exported symbols go through lazy pointers.  Multi-module
 			// just ensures that this happens for cross object file boundaries.
@@ -2841,7 +3019,7 @@ void Options::parse(int argc, const char* argv[])
 			else if ( strcmp(arg, "-interposable_list") == 0 ) {
                 snapshotFileArgIndex = 1;
 				fInterposeMode = kInterposeSome;
-				loadExportFile(argv[++i], "-interposable_list", fInterposeList);
+				loadExportFile(argv[++i], "-interposable_list", fInterposeList, kAllowWildcards);
 				cannotBeUsedWithBitcode(arg);
 			}
 			// Default for -interposable/-multi_module/-single_module.
@@ -2853,35 +3031,40 @@ void Options::parse(int argc, const char* argv[])
 				if ( fExportMode == kDontExportSome )
 					throw "can't use -exported_symbols_list and -unexported_symbols_list";
 				fExportMode = kExportSome;
-				loadExportFile(argv[++i], "-exported_symbols_list", fExportSymbols);
+				loadExportFile(argv[++i], "-exported_symbols_list", fExportSymbols, kAllowWildcards);
 			}
 			else if ( strcmp(arg, "-unexported_symbols_list") == 0 ) {
                 snapshotFileArgIndex = 1;
 				if ( fExportMode == kExportSome )
 					throw "can't use -unexported_symbols_list and -exported_symbols_list";
 				fExportMode = kDontExportSome;
-				loadExportFile(argv[++i], "-unexported_symbols_list", fDontExportSymbols);
+				loadExportFile(argv[++i], "-unexported_symbols_list", fDontExportSymbols, kAllowWildcards);
 			}
 			else if ( strcmp(arg, "-exported_symbol") == 0 ) {
 				if ( fExportMode == kDontExportSome )
 					throw "can't use -exported_symbol and -unexported_symbols";
 				fExportMode = kExportSome;
 				const char* symbol = checkForNullArgument(arg, argv[++i]);
-				fExportSymbols.insert(symbol);
+				fExportSymbols.insert(symbol, kAllowWildcards);
 			}
 			else if ( strcmp(arg, "-unexported_symbol") == 0 ) {
 				if ( fExportMode == kExportSome )
 					throw "can't use -unexported_symbol and -exported_symbol";
 				fExportMode = kDontExportSome;
 				const char* symbol = checkForNullArgument(arg, argv[++i]);
-				fDontExportSymbols.insert(symbol);
+				fDontExportSymbols.insert(symbol, kAllowWildcards);
+			}
+			else if ( strcmp(arg, "-no_exported_symbols") == 0 ) {
+				if ( fExportMode != kExportDefault )
+					throw "can't use -no_exported_symbols and -[un]exported_symbol[s_list]";
+				fExportMode = kExportSome;
 			}
 			else if ( strcmp(arg, "-non_global_symbols_no_strip_list") == 0 ) {
                 snapshotFileArgIndex = 1;
 				if ( fLocalSymbolHandling == kLocalSymbolsSelectiveExclude )
 					throw "can't use -non_global_symbols_no_strip_list and -non_global_symbols_strip_list";
 				fLocalSymbolHandling = kLocalSymbolsSelectiveInclude;
-				loadExportFile(argv[++i], "-non_global_symbols_no_strip_list", fLocalSymbolsIncluded);
+				loadExportFile(argv[++i], "-non_global_symbols_no_strip_list", fLocalSymbolsIncluded, kAllowWildcards);
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-non_global_symbols_strip_list") == 0 ) {
@@ -2889,7 +3072,7 @@ void Options::parse(int argc, const char* argv[])
 				if ( fLocalSymbolHandling == kLocalSymbolsSelectiveInclude )
 					throw "can't use -non_global_symbols_no_strip_list and -non_global_symbols_strip_list";
 				fLocalSymbolHandling = kLocalSymbolsSelectiveExclude;
-				loadExportFile(argv[++i], "-non_global_symbols_strip_list", fLocalSymbolsExcluded);
+				loadExportFile(argv[++i], "-non_global_symbols_strip_list", fLocalSymbolsExcluded, kAllowWildcards);
 				cannotBeUsedWithBitcode(arg);
 			}
 			// ??? Deprecate
@@ -2903,8 +3086,6 @@ void Options::parse(int argc, const char* argv[])
 			}
 			// Similar to -weak-l but uses the absolute path name to the library.
 			else if ( strcmp(arg, "-weak_library") == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				const char* path = checkForNullArgument(arg, argv[++i]);
 				FileInfo info = findFile(path);
 				info.options.fWeakImport = true;
@@ -2913,41 +3094,50 @@ void Options::parse(int argc, const char* argv[])
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-lazy_library") == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				const char* path = checkForNullArgument(arg, argv[++i]);
 				FileInfo info = findFile(path);
-				info.options.fLazyLoad = false;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
 				addLibrary(info);
-				fUsingLazyDylibLinking = false;
 				cannotBeUsedWithBitcode(arg);
 				warning("-lazy_library is deprecated, changing to regular link");
 			}
-			else if ( strcmp(arg, "-framework") == 0 ) {
+			else if ( strcmp(arg, "-needed_library") == 0 ) {
                 snapshotArgCount = 0;
+				const char* path = checkForNullArgument(arg, argv[++i]);
+				FileInfo info = findFile(path);
+				info.options.fNeeded = true;
+				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
+				addLibrary(info);
+			}
+			else if ( strcmp(arg, "-search_in_sparse_frameworks") == 0 ) {
+				fSearchInSparseFrameworks = true;
+			}
+			else if ( strcmp(arg, "-image_suffix") == 0 ) {
+				fImageSuffixes.push_back(checkForNullArgument(arg, argv[++i]));
+			}
+			else if ( strcmp(arg, "-framework") == 0 ) {
 				FileInfo info = findFramework(argv[++i]);
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
 				addLibrary(info);
 			}
 			else if ( strcmp(arg, "-weak_framework") == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				FileInfo info = findFramework(argv[++i]);
 				info.options.fWeakImport = true;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
 				addLibrary(info);
 			}
 			else if ( strcmp(arg, "-lazy_framework") == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				FileInfo info = findFramework(argv[++i]);
-				info.options.fLazyLoad = false;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
 				addLibrary(info);
-				fUsingLazyDylibLinking = false;
 				cannotBeUsedWithBitcode(arg);
 				warning("-lazy_framework is deprecated, changing to regular link");
+			}
+			else if ( strcmp(arg, "-needed_framework") == 0 ) {
+				FileInfo info = findFramework(argv[++i]);
+				info.options.fNeeded = true;
+				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
+				addLibrary(info);
 			}
 			else if ( strcmp(arg, "-search_paths_first") == 0 ) {
 				// previously handled by buildSearchPaths()
@@ -3075,6 +3265,7 @@ void Options::parse(int argc, const char* argv[])
 					warning("alignment for -segalign %s is not a power of two, using 0x%X", size, p2aligned);
 					fSegmentAlignment = p2aligned;
 				}
+				fForceAlignment = true;
 				cannotBeUsedWithBitcode(arg);
 			}
 			// Puts a specified segment at a particular address that must
@@ -3137,8 +3328,12 @@ void Options::parse(int argc, const char* argv[])
 				uint64_t temp = fZeroPageSize & (-4096); // page align
 				if ( (fZeroPageSize != temp)  )
 					warning("-pagezero_size not page aligned, rounding down");
-				 fZeroPageSize = temp;
+				fZeroPageSize = temp;
 				cannotBeUsedWithBitcode(arg);
+			}
+			else if ( strcmp(arg, "-implicit_pagezero") == 0 ) {
+				fImplicitPageZero = true;
+				fZeroPageSize     = ULLONG_MAX;
 			}
 			else if ( strcmp(arg, "-stack_addr") == 0 ) {
 				 const char* address = argv[++i];
@@ -3155,6 +3350,11 @@ void Options::parse(int argc, const char* argv[])
 			}
 			else if ( strcmp(arg, "-allow_stack_execute") == 0 ) {
 				fExecutableStack = true;
+				// Only Intel hardware supports executable stacks.
+				bool supportsExecutableStacks =
+					((fArchitecture == CPU_TYPE_I386) || (fArchitecture == CPU_TYPE_X86_64));
+				if (!supportsExecutableStacks)
+					throw "the target architecture doesn't support executable stacks";
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-allow_heap_execute") == 0 ) {
@@ -3163,10 +3363,9 @@ void Options::parse(int argc, const char* argv[])
 			}
 			else if ( strcmp(arg, "-sectalign") == 0 ) {
 				 if ( (argv[i+1]==NULL) || (argv[i+2]==NULL) || (argv[i+3]==NULL) )
-					throw "-sectalign missing <segment> <section> <file-path>";
+					throw "-sectalign missing <segment> <section> <hexadecimal-number>";
 				addSectionAlignment(argv[i+1], argv[i+2], argv[i+3]);
 				i += 3;
-				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-sectorder_detail") == 0 ) {
 				warnObsolete(arg);
@@ -3192,11 +3391,13 @@ void Options::parse(int argc, const char* argv[])
 				warnObsolete(arg);
 			}
 			else if ( strcmp(arg, "-platform_version") == 0 ) {
-				const char* platform = argv[++i];
-				const ld::PlatformInfo* info = isPlatformName(platform);
-				if (info == nullptr) {
-					throwf("unknown platform string \"%s\"", arg);
+				const char* platformStr = argv[++i];
+				if (platformStr == nullptr) {
+					throwf("platform and versions must be specified");
 				}
+				ld::Platform plat = ld::platformFromName(platformStr);
+				if ( plat == ld::Platform::unknown )
+					throwf("%s passed unknown platform name '%s'", arg, platformStr);
 				const char* versStr = checkForNullVersionArgument(arg, argv[++i]);
 				if ( versStr == NULL )
 					throwf("%s missing min version argument", arg);
@@ -3211,14 +3412,18 @@ void Options::parse(int argc, const char* argv[])
 				if ( !parsePackedVersion32(SDKVersStr, SDKValue) ) {
 					throwf("%s sdk version malformed: '%s'", arg, SDKVersStr);
 				}
-				if (fPlatforms.contains(info->platform)) {
-					std::string existingVersionStr = getVersionString32(fPlatforms.minOS(info->platform));
+				if ( fPlatforms.contains(plat) ) {
+					std::string existingVersionStr = getVersionString32(fPlatforms.minOS(plat));
 					warning("passed two min versions (%s, %s) for platform %s. Using %s.",
-							existingVersionStr.c_str(), versStr, info->printName, versStr);
-					fPlatforms.updateMinVersion(info->platform, minVersValue);
-					fPlatforms.updateSDKVersion(info->platform, SDKValue);
-				} else {
-					fPlatforms.insert(ld::PlatformVersion(info->platform, minVersValue, SDKValue));
+							existingVersionStr.c_str(), versStr, nameFromPlatform(plat), versStr);
+					fPlatforms.updateMinVersion(plat, minVersValue);
+					fPlatforms.updateSDKVersion(plat, SDKValue);
+				}
+				else {
+					// free-standing always overrides anything the compiler may have added
+					if ( plat == ld::Platform::freestanding )
+						fPlatforms.clear();
+					fPlatforms.insert(ld::PlatformVersion(plat, minVersValue, SDKValue));
 				}
 				fPlatfromVersionCmdFound = true;
 			}
@@ -3231,8 +3436,15 @@ void Options::parse(int argc, const char* argv[])
 					throwf("%s value malformed: '%s'", arg, versStr);
 				}
 				if ( value < info->minimumOsVersion ) {
-					value = info->minimumOsVersion;
-					warning("OS version (%s) too small, changing to %s", versStr, getVersionString32(info->minimumOsVersion).c_str());
+					if ( info->platform == ld::Platform::iOSMac ) {
+						value = info->minimumOsVersion;
+						warning("changing %s minOS version from %s to %s", info->printName, versStr, getVersionString32(info->minimumOsVersion).c_str());
+					}
+#if 0 // ld64-port: addded #if 0
+					else {
+						warning("building for %s %s is deprecated", info->printName, versStr);
+					}
+#endif
 				}
 				if (fPlatforms.contains(info->platform)) {
 					std::string existingVersionStr = getVersionString32(fPlatforms.minOS(info->platform));
@@ -3276,14 +3488,13 @@ void Options::parse(int argc, const char* argv[])
 				 const char* name = argv[++i];
 				if ( name == NULL )
 					throw "-why_live missing symbol name argument";
-				fWhyLive.insert(name);
+				fWhyLive.insert(name, kAllowWildcards);
 			}
 			else if ( strcmp(arg, "-u") == 0 ) {
 				const char* name = argv[++i];
 				if ( name == NULL )
 					throw "-u missing argument";
 				fInitialUndefines.push_back(name);
-				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-U") == 0 ) {
 				const char* name = argv[++i];
@@ -3323,7 +3534,11 @@ void Options::parse(int argc, const char* argv[])
 			else if ( strcmp(arg, "-dead_strip") == 0 ) {
 				fDeadStrip = true;
 			}
+			else if ( strcmp(arg, "-remove_swift_reflection_metadata_sections") == 0 ) {
+				fRemoveSwiftReflectionMetadataSections = true;
+			}
 			else if ( strcmp(arg, "-no_dead_strip_inits_and_terms") == 0 ) {
+				warnObsolete(arg);
 				fDeadStrip = true;
 			}
 			else if ( strcmp(arg, "-w") == 0 ) {
@@ -3355,9 +3570,6 @@ void Options::parse(int argc, const char* argv[])
 			}
 			else if ( strcmp(arg, "-t") == 0 ) {
 				fLogAllFiles = true;
-			}
-			else if ( strcmp(arg, "-whatsloaded") == 0 ) {
-				fLogObjectFiles = true;
 			}
 			else if ( strcmp(arg, "-A") == 0 ) {
 				warnObsolete(arg);
@@ -3535,7 +3747,13 @@ void Options::parse(int argc, const char* argv[])
 			}
 			else if ( strcmp(arg, "-rpath") == 0 ) {
 				const char* path = checkForNullArgument(arg, argv[++i]);
+				const std::string rpath_str = path;
+				if (seen_rpaths.count(rpath_str)) {
+					fprintf(stderr, "ld: warning: duplicate -rpath '%s' ignored\n", rpath_str.c_str());
+				} else {
 				fRPaths.push_back(path);
+				seen_rpaths.insert(rpath_str);
+				}
 			}
 			else if ( strcmp(arg, "-read_only_stubs") == 0 ) {
 				fReadOnlyx86Stubs = true;
@@ -3555,8 +3773,6 @@ void Options::parse(int argc, const char* argv[])
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strncmp(arg, "-reexport-l", 11) == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				FileInfo info = findLibrary(&arg[11], true);
 				info.options.fReExport = true;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
@@ -3564,8 +3780,6 @@ void Options::parse(int argc, const char* argv[])
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-reexport_library") == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				const char* path = checkForNullArgument(arg, argv[++i]);
 				FileInfo info = findFile(path);
 				info.options.fReExport = true;
@@ -3583,8 +3797,6 @@ void Options::parse(int argc, const char* argv[])
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strncmp(arg, "-upward-l", 9) == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				FileInfo info = findLibrary(&arg[9], true);
 				info.options.fUpward = true;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
@@ -3592,8 +3804,6 @@ void Options::parse(int argc, const char* argv[])
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-upward_library") == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				const char* path = checkForNullArgument(arg, argv[++i]);
 				FileInfo info = findFile(path);
 				info.options.fUpward = true;
@@ -3602,8 +3812,6 @@ void Options::parse(int argc, const char* argv[])
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-upward_framework") == 0 ) {
-                // SNAPSHOT FIXME: what should we do for link snapshots? (ignore for now)
-                snapshotArgCount = 0;
 				FileInfo info = findFramework(argv[++i]);
 				info.options.fUpward = true;
 				info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
@@ -3632,8 +3840,12 @@ void Options::parse(int argc, const char* argv[])
 				fAddCompactUnwindEncoding = false;
 				cannotBeUsedWithBitcode(arg);
 			}
+			else if ( strcmp(arg, "-no_dwarf_unwind") == 0 ) {
+				fRemoveDwarfUnwindSections = true;
+				cannotBeUsedWithBitcode(arg);
+			}
 			else if ( strcmp(arg, "-mllvm") == 0 ) {
-				const char* opts = checkForNullArgument(arg, argv[++i]);
+				const char* opts = checkForNullArgument(arg, argv[++i], true);
 				fLLVMOptions.push_back(opts);
 				cannotBeUsedWithBitcode(arg);
 			}
@@ -3644,10 +3856,6 @@ void Options::parse(int argc, const char* argv[])
 			}
 			else if ( strcmp(arg, "-no_order_inits") == 0 ) {
 				fAutoOrderInitializers = false;
-				cannotBeUsedWithBitcode(arg);
-			}
-			else if ( strcmp(arg, "-no_order_data") == 0 ) {
-				fOrderData = false;
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-seg_page_size") == 0 ) {
@@ -3667,8 +3875,8 @@ void Options::parse(int argc, const char* argv[])
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-exported_symbols_order") == 0 ) {
-                snapshotFileArgIndex = 1;
-				loadSymbolOrderFile(argv[++i], fExportSymbolsOrder);
+ 				warnObsolete("-exported_symbols_order");
+ 				++i;
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-no_compact_linkedit") == 0 ) {
@@ -3682,7 +3890,7 @@ void Options::parse(int argc, const char* argv[])
 				fWarnCompactUnwind = true;
 			}
 			else if ( strcmp(arg, "-allow_sub_type_mismatches") == 0 ) {
-				fAllowCpuSubtypeMismatches = true;
+				fAllowCpuSubtypeMismatchesForceOn = true;
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-no_zero_fill_sections") == 0 ) {
@@ -3706,6 +3914,18 @@ void Options::parse(int argc, const char* argv[])
 				else
 					warning("ignoring unrecognized argument (%s) to -objc_abi_version", version);
 			}
+			else if ( strcmp(arg, "-warn_unused_dylibs") == 0 ) {
+				fWarnUnusedDylibsForceOn = true;
+			}
+			else if ( strcmp(arg, "-no_warn_unused_dylibs") == 0 ) {
+				fWarnUnusedDylibsForceOff = true;
+			}
+			else if ( strcmp(arg, "-objc_relative_method_lists") == 0 ) {
+				fForceObjCRelativeMethodListsOn = true;
+			}
+			else if ( strcmp(arg, "-no_objc_relative_method_lists") == 0 ) {
+				fForceObjCRelativeMethodListsOff = true;
+			}
 			else if ( strcmp(arg, "-warn_weak_exports") == 0 ) {
 				fWarnWeakExports = true;
 			}
@@ -3713,24 +3933,23 @@ void Options::parse(int argc, const char* argv[])
 				fNoWeakExports = true;
 			}
 			else if ( strcmp(arg, "-objc_gc_compaction") == 0 ) {
-				fObjcGcCompaction = true;
-				cannotBeUsedWithBitcode(arg);
+				warnObsolete(arg);
 			}
 			else if ( strcmp(arg, "-objc_gc") == 0 ) {
-				fObjCGc = true;
-				if ( fObjCGcOnly ) {
-					warning("-objc_gc overriding -objc_gc_only");
-					fObjCGcOnly = false;
-				}
-				cannotBeUsedWithBitcode(arg);
+				warnObsolete(arg);
 			}
 			else if ( strcmp(arg, "-objc_gc_only") == 0 ) {
-				fObjCGcOnly = true;
-				if ( fObjCGc ) {
-					warning("-objc_gc_only overriding -objc_gc");
-					fObjCGc = false;
-				}
-				cannotBeUsedWithBitcode(arg);
+				warnObsolete(arg);
+			}
+			else if ( strcmp(arg, "-objc_stubs_small") == 0 ) {
+				fObjcSmallStubs = true;
+			}
+			else if ( strcmp(arg, "-objc_stubs_fast") == 0 ) {
+				fObjcSmallStubs = false;
+			}
+			else if ( strcmp(arg, "-no_huge") == 0 ) {
+				// rdar://113231351 (ld64: add -no_huge option to disable the x86 huge pass)
+				fRunHugePass = false;
 			}
 			else if ( strcmp(arg, "-demangle") == 0 ) {
 				fDemangle = true;
@@ -3765,33 +3984,33 @@ void Options::parse(int argc, const char* argv[])
 			}
 			else if ( strcmp(arg, "-force_symbols_weak_list") == 0 ) {
                 snapshotFileArgIndex = 1;
-				loadExportFile(argv[++i], "-force_symbols_weak_list", fForceWeakSymbols);
+				loadExportFile(argv[++i], "-force_symbols_weak_list", fForceWeakSymbols, kAllowWildcards);
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-force_symbols_not_weak_list") == 0 ) {
                 snapshotFileArgIndex = 1;
-				loadExportFile(argv[++i], "-force_symbols_not_weak_list", fForceNotWeakSymbols);
+				loadExportFile(argv[++i], "-force_symbols_not_weak_list", fForceNotWeakSymbols, kAllowWildcards);
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-force_symbol_weak") == 0 ) {
 				const char* symbol = argv[++i];
 				if ( symbol == NULL )
 					throw "-force_symbol_weak missing <symbol>";
-				fForceWeakSymbols.insert(symbol);
+				fForceWeakSymbols.insert(symbol, kAllowWildcards);
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-force_symbol_not_weak") == 0 ) {
 				const char* symbol = argv[++i];
 				if ( symbol == NULL )
 					throw "-force_symbol_not_weak missing <symbol>";
-				fForceNotWeakSymbols.insert(symbol);
+				fForceNotWeakSymbols.insert(symbol, kAllowWildcards);
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-reexported_symbols_list") == 0 ) {
                 snapshotFileArgIndex = 1;
 				if ( fExportMode == kExportSome )
 					throw "can't use -exported_symbols_list and -reexported_symbols_list";
-				loadExportFile(argv[++i], "-reexported_symbols_list", fReExportSymbols);
+				loadExportFile(argv[++i], "-reexported_symbols_list", fReExportSymbols, kAllowWildcards);
 			}
 			else if ( strcmp(arg, "-dyld_env") == 0 ) {
 				const char* envarg = argv[++i];
@@ -3859,7 +4078,7 @@ void Options::parse(int argc, const char* argv[])
 			}
 			else if ( strcmp(arg, "-force_symbols_coalesce_list") == 0 ) {
                 snapshotFileArgIndex = 1;
-				loadExportFile(argv[++i], "-force_symbols_coalesce_list", fForceCoalesceSymbols);
+				loadExportFile(argv[++i], "-force_symbols_coalesce_list", fForceCoalesceSymbols, kAllowWildcards);
 			}
 			else if ( strcmp(arg, "-add_linker_option") == 0 ) {
 				// ex: -add_linker_option '-framework Foundation'
@@ -3929,14 +4148,16 @@ void Options::parse(int argc, const char* argv[])
 			else if ( strcmp(arg, "-move_to_ro_segment") == 0 ) {
 				 if ( (argv[i+1]==NULL) || (argv[i+2]==NULL) )
 					throw "-move_to_ro_segment missing <segment> <symbol-list-file>";
-				addSymbolMove(argv[i+1], argv[i+2], fSymbolsMovesCode, "-move_to_ro_segment");
+				addSymbolMove(argv[i+1], argv[i+2], fSymbolsMovesCode, "-move_to_ro_segment", kAllowWildcards);
+				snapshotFileArgIndex = 2;
 				i += 2;
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-move_to_rw_segment") == 0 ) {
 				 if ( (argv[i+1]==NULL) || (argv[i+2]==NULL) )
 					throw "-move_to_rw_segment missing <segment> <symbol-list-file>";
-				addSymbolMove(argv[i+1], argv[i+2], fSymbolsMovesData, "-move_to_rw_segment");
+				addSymbolMove(argv[i+1], argv[i+2], fSymbolsMovesData, "-move_to_rw_segment", kAllowWildcards);
+				snapshotFileArgIndex = 2;
 				i += 2;
 				cannotBeUsedWithBitcode(arg);
 			}
@@ -4016,16 +4237,21 @@ void Options::parse(int argc, const char* argv[])
 				i++;
 			}
 			else if ( strcmp(arg, "-force_load_swift_libs") == 0 ) {
-				fForceLoadSwiftLibs = true;
+				// previously handled by buildSearchPaths()
 			}
 			else if ( strcmp(arg, "-not_for_dyld_shared_cache") == 0 ) {
+				fSharedRegionEligibleForceOff = true;
+				cannotBeUsedWithBitcode(arg);
+			}
+			else if ( strcmp(arg, "-no_shared_cache_eligible") == 0 ) {
+				fAddMarkerForCacheIneligibleDylibs = true;
 				fSharedRegionEligibleForceOff = true;
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-dirty_data_list") == 0 ) {
 				 if ( argv[i+1] == NULL )
 					throw "-dirty_data_list missing <symbol-list-file>";
-				addSymbolMove("__DATA_DIRTY", argv[i+1], fSymbolsMovesData, "-dirty_data_list");
+				addSymbolMove("__DATA_DIRTY", argv[i+1], fSymbolsMovesData, "-dirty_data_list", kAllowWildcards);
 				++i;
 				cannotBeUsedWithBitcode(arg);
 			}
@@ -4037,12 +4263,26 @@ void Options::parse(int argc, const char* argv[])
 				fUseDataConstSegmentForceOff = true;
 				cannotBeUsedWithBitcode(arg);
 			}
+			else if ( strcmp(arg, "-const_selrefs") == 0 ) {
+				fConstSelectorRefsForceOn = true;
+				cannotBeUsedWithBitcode(arg);
+			}
+			else if ( strcmp(arg, "-no_const_selrefs") == 0 ) {
+				fConstSelectorRefsForceOff = true;
+				cannotBeUsedWithBitcode(arg);
+			}
 			else if ( strcmp(arg, "-text_exec") == 0 ) {
 				fUseTextExecSegment = true;
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-add_split_seg_info") == 0) {
 				fSharedRegionEligible = true;
+				cannotBeUsedWithBitcode(arg);
+			}
+			else if ( strcmp(arg, "-no_auth_data") == 0 ) {
+#if SUPPORT_ARCH_arm64e
+				fUseAuthDataSegmentForceOff = true;
+#endif
 				cannotBeUsedWithBitcode(arg);
 			}
 			else if ( strcmp(arg, "-no_deduplicate") == 0 ) {
@@ -4086,12 +4326,26 @@ void Options::parse(int argc, const char* argv[])
 				fMakeThreadedStartsSection = true;
 			}
 			else if ( strcmp(arg, "-fixup_chains_section") == 0 ) {
-				fMakeChainedFixups = true;
+				fMakeChainedFixupsForceOn = true;
 				fMakeChainedFixupsSection = true;
 			}
-			else if ( strcmp(arg, "-fixup_chains") == 0 ) {
-				fMakeChainedFixups = true;
+			else if ( strcmp(arg, "-fixup_chains_section_vm") == 0 ) {
+				fMakeChainedFixupsForceOn = true;
+				fMakeChainedFixupsSection = true;
+				fChainedFixupsSectionUseVMOffsets = true;
 			}
+			else if ( strcmp(arg, "-fixup_chains") == 0 ) {
+				fMakeChainedFixupsForceOn = true;
+			}
+			else if ( strcmp(arg, "-no_fixup_chains") == 0 ) {
+				fMakeChainedFixupsForceOff = true;
+			}
+			else if ( strcmp(arg, "-fixup_chains_steal_pointers") == 0 ) {
+				fFixupChainsStealPointers = true;
+			}
+			else if (strcmp(arg, "-rebase_section") == 0) {
+			    fMakeRebaseSection = true;
+            }
 			else if (strcmp(arg, "-debug_variant") == 0) {
 			    fDebugVariant = true;
             }
@@ -4101,11 +4355,57 @@ void Options::parse(int argc, const char* argv[])
 			else if (strcmp(arg, "-init_offsets") == 0) {
 				fMakeInitializersIntoOffsets = true;
 			}
+			else if (strcmp(arg, "-adhoc_codesign") == 0) {
+				fAdHocSignForceOn = true;
+			}
+			else if (strcmp(arg, "-no_adhoc_codesign") == 0) {
+				fAdHocSignForceOff = true;
+			}
 			else if (strcmp(arg, "-oso_prefix") == 0) {
 				const char* path = argv[++i];
 				if ( path == NULL )
 					throw "-oso_prefix missing <path>";
-				fOSOPrefixPath = path;
+				if ( strcmp(path, ".") == 0 ) {
+					// transform `.` into pwd.
+					char* expandedPath = new char[MAXPATHLEN + 2];
+					if ( getcwd(expandedPath, MAXPATHLEN) == NULL )
+						throw "-oso_prefix path '.' cannot be expanded";
+					unsigned len = strlen(expandedPath);
+					expandedPath[len] = '/';
+					expandedPath[len + 1] = '\0';
+					fOSOPrefixPath = expandedPath;
+				} else {
+					fOSOPrefixPath = path;
+				}
+			}
+			else if ( strcmp(arg, "-reproducible") == 0 ) {
+				fReproducible = true;
+			}
+			else if ( strncmp(arg, "-O", 2) == 0 ) { // Note: must be after "-ObjC"
+				// for now the only variant ld64 handles is -O0 which turns off deduplication pass
+				if ( strcmp(arg, "-O0") == 0 )
+					fDeDupe = false;
+
+				std::string_view val = arg;
+				val = val.substr(2);
+				if ( val == "0" )
+					fOptLevel = OptimizationLevel::O0;
+				else if ( val == "1" )
+					fOptLevel = OptimizationLevel::O1;
+				else if ( val == "2" )
+					fOptLevel = OptimizationLevel::O2;
+				else if ( val == "3" )
+					fOptLevel = OptimizationLevel::O3;
+				else if ( val == "s" || val == "size" )
+					fOptLevel = OptimizationLevel::Os;
+				else if ( val == "z" )
+					fOptLevel = OptimizationLevel::Oz;
+				else
+					fOptLevel = OptimizationLevel::unknown;
+			}
+			else if (strcmp(arg, "-objc_class_ro_signing_mismatch") == 0) {
+					const char* setting = checkForNullArgument(arg, argv[++i]);
+					fWarnOnClassROSigningMismatches = !strcasecmp(setting, "warn");
 			}
 			// put this last so that it does not interfer with other options starting with 'i'
 			else if ( strncmp(arg, "-i", 2) == 0 ) {
@@ -4131,47 +4431,38 @@ void Options::parse(int argc, const char* argv[])
 		else {
 			FileInfo info = findFile(arg);
 			info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)i);
+			if ( isCompilerSupportLib(info.path) )
+				info.options.fStaticLibMode = LibraryOptions::ArchiveLoadMode::lazy;
+
 			if ( strcmp(&info.path[strlen(info.path)-2], ".a") == 0 )
 				addLibrary(info);
 			else
 				fInputFiles.push_back(info);
 		}
 	}
-	
-	// if a -lazy option was used, implicitly link in lazydylib1.o
-	if ( fUsingLazyDylibLinking ) {
-		FileInfo info = findLibrary("lazydylib1.o");
-		info.ordinal = ld::File::Ordinal::makeArgOrdinal((uint16_t)argc);
-		addLibrary(info);
-	}
-    
-    if (fSnapshotRequested)
-        fLinkSnapshot.createSnapshot();
-
-	if ( kKextBundle == fOutputKind ) {
-		if ( fKextObjectsEnable < 0 )
-			fKextObjectsEnable = ((fArchitecture == CPU_TYPE_ARM64) || (fArchitecture == CPU_TYPE_ARM));
-
-		if (fKextObjectsEnable > 0) {
-			if ( !fKextObjectsDirPath ) {
-				const char* dstroot;
-				const char* objdir = getenv("LD_KEXT_OBJECTS_DIR");
-				if ( objdir )
-					fKextObjectsDirPath = strdup(objdir);
-				else if ( (dstroot = getenv("DSTROOT")) )
-					asprintf((char **)&fKextObjectsDirPath, "%s/AppleInternal/KextObjects", dstroot);
-			}
-			fLinkSnapshot.setSnapshotMode(Snapshot::SNAPSHOT_KEXT);
-			fLinkSnapshot.createSnapshot();
-		}
-	}
+	    
+	if (fSnapshotRequested)
+		fLinkSnapshot.createSnapshot();
 }
 
 bool Options::shouldUseBuildVersion(ld::Platform plat, uint32_t minOSvers) const
 {
-	// certain dylibs need to use old load commands
+	// Allow B&I to force old load commands
 	if ( forceLegacyVersionLoadCommands() )
 		return false;
+
+#if SUPPORT_ARCH_arm64 || SUPPORT_ARCH_arm64e
+	// all arm64 variants are new and use LC_BUILD_VERSION
+	if ( fArchitecture == CPU_TYPE_ARM64 ) {
+		// except for pre-12.0 iOS and tvOS devices
+		if ( ((plat == ld::Platform::iOS) || (plat == ld::Platform::tvOS)) && (minOSvers < 0x000C0000) )
+			return false;
+		return true;
+	}
+#endif
+
+
+	// three libsystem simulator support dylibs need to use old load commands to work with old simulators
 	if ( isSimulatorSupportDylib() && (plat != ld::Platform::iOSMac) )
 		return false;
 
@@ -4191,6 +4482,7 @@ bool Options::shouldUseBuildVersion(ld::Platform plat, uint32_t minOSvers) const
 void Options::buildSearchPaths(int argc, const char* argv[])
 {
 	bool addStandardLibraryDirectories = true;
+	ld::Platform platform = ld::Platform::unknown;
 	std::vector<const char*> libraryPaths;
 	std::vector<const char*> frameworkPaths;
 	libraryPaths.reserve(10);
@@ -4229,8 +4521,8 @@ void Options::buildSearchPaths(int argc, const char* argv[])
 			addStandardLibraryDirectories = false;
 		else if ( strcmp(argv[i], "-v") == 0 ) {
 			fVerbose = true;
-			extern const char ldVersionString[];
-			fprintf(stderr, "%s", ldVersionString);
+			extern const char ld_classicVersionString[];
+			fprintf(stderr, "%s", ld_classicVersionString);
 			fprintf(stderr, "BUILD "  __TIME__ " "  __DATE__"\n");
 			fprintf(stderr, "configured to support archs: %s\n", ALL_SUPPORTED_ARCHS);
 			 // if only -v specified, exit cleanly
@@ -4258,7 +4550,7 @@ void Options::buildSearchPaths(int argc, const char* argv[])
 		}
 		else if ( strcmp(argv[i], "-version_details") == 0 ) {
 			fVerbose = true;
-			extern const char ldVersionString[];
+			extern const char ld_classicVersionString[];
 			fprintf(stdout, "{\n");
 			fprintf(stdout, "\t\"version\": \"%s\",\n", STRINGIFY(LD64_VERSION_NUM));
 			fprintf(stdout, "\t\"architectures\": [\n");
@@ -4298,7 +4590,7 @@ void Options::buildSearchPaths(int argc, const char* argv[])
 		}
 		else if ( strcmp(argv[i], "-syslibroot") == 0 ) {
 			const char* path = argv[++i];
-			if ( path == NULL )
+			if ( path == NULL || strlen(path) == 0 )
 				throw "-syslibroot missing argument";
 			fSDKPaths.push_back(path);
 		}
@@ -4326,16 +4618,45 @@ void Options::buildSearchPaths(int argc, const char* argv[])
 #endif // !HAVE_XAR_XAR_H || !LTO_SUPPORT
 			fBundleBitcode = true;
 		}
+		else if ( strcmp(argv[i], "-platform_version") == 0 ) {
+			const char* platformStr = argv[++i];
+			if (platformStr == nullptr) {
+				throwf("platform and versions must be specified");
+			}
+			platform = ld::platformFromName(platformStr);
+			++i;
+		}
+		// <rdar://problem/69779774> ld64 silently fails to add search paths for DriverKit when not using -platform_version
+		else if ( const ld::PlatformInfo* info = isPlatformOption(argv[i]) ) {
+			platform = info->platform;
+		}
+		// Similar to --whole-archive.
+		else if ( strcmp(argv[i], "-all_load") == 0 ) {
+			fFullyLoadArchives = true;
+		}
+		// Similar to -all_load
+		else if ( strcmp(argv[i], "-ObjC") == 0 ) {
+			fLoadAllObjcObjectsFromArchives = true;
+		}
+		else if ( strcmp(argv[i], "-force_load_swift_libs") == 0 ) {
+			fForceLoadSwiftLibs = true;
+		}
 	}
 	int standardLibraryPathsStartIndex = libraryPaths.size();
 	int standardFrameworkPathsStartIndex = frameworkPaths.size();
 	if ( addStandardLibraryDirectories ) {
-		libraryPaths.push_back("/usr/lib");
-		libraryPaths.push_back("/usr/local/lib");
+		if ( platform == ld::Platform::driverKit ) {
+			// <rdar://problem/60663707> ld64 should use different default search paths for driverkit programs, so clang does not have to add them
+			libraryPaths.push_back("/System/DriverKit/usr/lib");
+			frameworkPaths.push_back("/System/DriverKit/System/Library/Frameworks/");
+		}
+		else {
+			libraryPaths.push_back("/usr/lib");
+			libraryPaths.push_back("/usr/local/lib");
 
-		frameworkPaths.push_back("/Library/Frameworks/");
-		frameworkPaths.push_back("/System/Library/Frameworks/");
-		// <rdar://problem/5433882> remove /Network/Library/Frameworks from default search path
+			frameworkPaths.push_back("/Library/Frameworks/");
+			frameworkPaths.push_back("/System/Library/Frameworks/");
+		}
 	}
 
 	// <rdar://problem/5829579> Support for configure based hacks 
@@ -4517,14 +4838,19 @@ void Options::parsePreCommandLineEnvironmentSettings()
 	}
 	
 	if (getenv("LD_ALLOW_CPU_SUBTYPE_MISMATCHES") != NULL)
-		fAllowCpuSubtypeMismatches = true;
+		fAllowCpuSubtypeMismatchesForceOn = true;
 	
 	if (getenv("LD_DYLIB_CPU_SUBTYPES_MUST_MATCH") != NULL)
-		fEnforceDylibSubtypesMatch = true;
+		fAllowCpuSubtypeMismatchesForceOff = true;
 
 	if (getenv("LD_WARN_ON_SWIFT_ABI_VERSION_MISMATCHES") != NULL)
 		fWarnOnSwiftABIVersionMismatches = true;
-	
+
+	const char* classRoMismatch = getenv("LD_OBJC_CLASS_RO_SIGNING_MISMATCH");
+	if (!classRoMismatch)
+		classRoMismatch = "warn";
+	fWarnOnClassROSigningMismatches = !strcasecmp(classRoMismatch, "warn");
+
 	sWarningsSideFilePath = getenv("LD_WARN_FILE");
 	
 	const char* customDyldPath = getenv("LD_DYLD_PATH");
@@ -4561,7 +4887,8 @@ void Options::parsePreCommandLineEnvironmentSettings()
 	}
 
 	// <rdar://problem/38679559> ld64 should consider RC_RELEASE when calculating a binary's UUID
-	fBuildContextName = getenv("RC_RELEASE");
+	// rdar://47768207 (ld64 should use RC_UUID_SALT instead of RC_RELEASE when calculating a binary's UUID)
+	fBuildContextName = getenv("RC_UUID_SALT");
 	
 #ifdef TAPI_SUPPORT
 	if (getenv("LD_PREFER_TAPI_FILE") != NULL)
@@ -4616,6 +4943,12 @@ bool Options::sharedCacheEligiblePath(const char* path) const
 	if ( (strncmp(path, "/usr/lib/", 9) == 0) || (strncmp(path, "/System/Library/", 16) == 0) )
 		return true;
 
+	if ( platforms().contains(ld::Platform::driverKit) ) {
+		if ( strncmp(path, "/System/DriverKit/", 18) == 0 )
+			return true;
+	}
+
+
 	// <rdar://problem/48183961> Dylibs with install_names in /Library/Apple/ should be eligible for dyld shared cache
 	if ( platforms().contains(ld::Platform::macOS) ) {
 		if ( (strncmp(path, "/Library/Apple/usr/lib/", 23) == 0) || (strncmp(path, "/Library/Apple/System/Library/", 30) == 0) )
@@ -4632,6 +4965,15 @@ bool Options::sharedCacheEligiblePath(const char* path) const
 
 void Options::reconfigureDefaults()
 {
+	for (const char* sdkPath : fSDKPaths) {
+		std::string possiblePath = std::string(sdkPath) + "/AppleInternal/";
+		struct stat statBuffer;
+		if ( stat(possiblePath.c_str(), &statBuffer) == 0 ) {
+			fInternalSDK = true;
+			break;
+		}
+	}
+
 	// -preload maps to "freestanding" platform
 	if ( fOutputKind == Options::kPreload ) {
 		// Some EFI builds set -macosx_version_min, even though they are -preload
@@ -4661,10 +5003,6 @@ void Options::reconfigureDefaults()
 					stop = true;
 					uint32_t value;
 					if ( parsePackedVersion32(versStr, value) ) {
-						if ( value < info.minimumOsVersion ) {
-							value = info.minimumOsVersion;
-							warning("OS version (%s) too small, changing to %s", versStr, getVersionString32(info.minimumOsVersion).c_str());
-						}
 						fPlatforms.insert(ld::PlatformVersion(info.platform, value));
 					}
 					else {
@@ -4673,6 +5011,26 @@ void Options::reconfigureDefaults()
 				}
 			}
 		});
+	}
+
+	// Bump iOSMac version if zippering
+	if ( fPlatforms.contains(ld::Platform::macOS) && fPlatforms.contains(ld::Platform::iOSMac) ) {
+		uint32_t macOSVersion = fPlatforms.minOS(ld::Platform::macOS);
+		uint32_t macOSMajorVersion = (macOSVersion >> 16) & 0xFFFF;
+		uint32_t iOSMacVersion = fPlatforms.minOS(ld::Platform::iOSMac);
+		uint32_t iOSMacOSMajorVersion = (iOSMacVersion >> 16) & 0xFFFF;
+
+		// macOS 11 -> iOSMac 14, and so on
+		uint32_t newMajorVersion = macOSMajorVersion < 26 ? macOSMajorVersion + 3 : macOSMajorVersion;
+		// rdar://154107557 (ld64 fix handling of zippered versions for macOS 26+)
+		if ( newMajorVersion > iOSMacOSMajorVersion ) {
+			uint32_t newVersion = newMajorVersion << 16;
+			std::string oldVersionString = getVersionString32(iOSMacVersion);
+			std::string newVersionString = getVersionString32(newVersion);
+			warning("changing Mac Catalyst minOS version from %s to %s", oldVersionString.c_str(), newVersionString.c_str());
+
+			fPlatforms.updateMinVersion(ld::Platform::iOSMac, newVersion);
+		}
 	}
 
 	// sync reader options
@@ -4703,9 +5061,15 @@ void Options::reconfigureDefaults()
 
 	// default to adding functions start for dynamic code, static code must opt-in
 	switch ( fOutputKind ) {
+		case Options::kKextBundle:
+#if SUPPORT_ARCH_arm64e
+			// rdar://113276963 (ER: Function starts by default for kexts)
+			if ( !fFunctionStartsForcedOff )
+				fFunctionStartsLoadCommand = internalSDK() && (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E);
+#endif
+			[[clang::fallthrough]];
 		case Options::kPreload:
 		case Options::kStaticExecutable:
-		case Options::kKextBundle:
 			if ( fDataInCodeInfoLoadCommandForcedOn )
 				fDataInCodeInfoLoadCommand = true;
 			if ( fFunctionStartsForcedOn )
@@ -4739,6 +5103,9 @@ void Options::reconfigureDefaults()
 				fUndefinedTreatment = kUndefinedDynamicLookup;
 				break;
 			case CPU_TYPE_ARM64:
+#if SUPPORT_ARCH_arm64_32
+			case CPU_TYPE_ARM64_32:
+#endif
 				// arm64 uses new MH_KEXT_BUNDLE type
 				fMakeCompressedDyldInfo = false;
 				fMakeCompressedDyldInfoForceOff = true;
@@ -4791,11 +5158,6 @@ void Options::reconfigureDefaults()
 					fMaxAddress = 0xFFFFFFFF;
 					break;
 			}
-			// range check -seg1addr for ARM
-			if ( fBaseAddress > fMaxAddress ) {
-				warning("ignoring -seg1addr 0x%08llX.  Address out of range.", fBaseAddress);
-				fBaseAddress = 0;
-			}
 			break;
 	}
 
@@ -4816,6 +5178,11 @@ void Options::reconfigureDefaults()
 		fUseDataConstSegment = true;
 		fUseTextExecSegment = true;
 		fSharedRegionEligible = true;
+	}
+
+	// <rdar://problem/76428327>
+	if ( fDebugVariant && (fOutputKind == Options::kDynamicLibrary) ) {
+		fSharedRegionEligible = false;
 	}
 
 	// by default, use __DATA_CONST for all userland binaries targeting newer OS
@@ -4844,10 +5211,82 @@ void Options::reconfigureDefaults()
 		}
 	}
 
-	// Use V2 shared cache info when targetting newer OSs
-	if ( fSharedRegionEligible && platforms().minOS(ld::supportsSplitSegV2) ) {
+	// If we are going to be shared cache eligible, work out if we have dirty data as that requires V2
+	if ( fSharedRegionEligible && (fArchitecture != CPU_TYPE_I386)
+		&& (platforms().minOS(ld::supportsSplitSegV2) || (fArchitecture == CPU_TYPE_ARM64))
+		&& (fOutputKind != OutputKind::kKextBundle /* rdar://109380314 */ ) ) {
+		// If -dirty_data_list not specified, look in $SDKROOT/AppleInternal/DirtyDataFiles/<dylib>.dirty for dirty data list
+		if ( fSymbolsMovesData.empty() && ( installPath() != NULL) && !fSDKPaths.empty() ) {
+			const char* dylibLeaf = strrchr(installPath(), '/');
+			if ( dylibLeaf ) {
+				char path[PATH_MAX];
+				strlcpy(path , fSDKPaths.front(), sizeof(path));
+				strlcat(path , "/AppleInternal/DirtyDataFiles", sizeof(path));
+				strlcat(path , dylibLeaf, sizeof(path));
+				strlcat(path , ".dirty", sizeof(path));
+				FileInfo info(*this);
+				if ( info.checkFileExists(*this, path) )
+					// <rdar://problem/54355096> ld: Disable wildcard matching in dirty data lists sourced from /AppleInternal/DirtyDataFiles
+					addSymbolMove("__DATA_DIRTY", path, fSymbolsMovesData, "-dirty_data_list", kDisallowWildcards);
+			}
+		}
+
+		// Look in $SDKROOT/AppleInternal/AccessibilityLinkerSymbols/<dylib>.axsymbols for objc-class names
+		if ( (fDylibInstallName != NULL) && !fSDKPaths.empty() ) {
+			const char* dylibLeaf = strrchr(fDylibInstallName, '/');
+			if ( dylibLeaf ) {
+				char path[PATH_MAX];
+				strlcpy(path , fSDKPaths.front(), sizeof(path));
+				strlcat(path , "/AppleInternal/AccessibilityLinkerSymbols", sizeof(path));
+				strlcat(path , dylibLeaf, sizeof(path));
+				strlcat(path , ".axsymbols", sizeof(path));
+				FileInfo info(*this);
+				if ( info.checkFileExists(*this, path) ) {
+					SymbolsMove tmp;
+					fSymbolsMovesAXMethodLists.push_back(tmp);
+					loadExportFile(path, ".axsymbols", fSymbolsMovesAXMethodLists.back().symbols, kAllowWildcards);
+				}
+			}
+		}
+	}
+
+	// <rdar://problem/48979517> if aliases are used with dirty data, allow alias to do the move
+	if ( !fSymbolsMovesData.empty() && !fAliases.empty() ) {
+		for (const AliasPair& pair : fAliases) {
+			for (SymbolsMove& moveInfo : fSymbolsMovesData) {
+				bool matchBecauseOfWildcard;
+				if ( moveInfo.symbols.contains(pair.alias, &matchBecauseOfWildcard) ) {
+					moveInfo.symbols.insert(pair.realName, kAllowWildcards);
+				}
+			}
+		}
+	}
+
+	// <rdar://problem/32138080> Automatically use OrderFiles found in the AppleInternal SDK
+	if ( (fFinalName != NULL) && fOrderedSymbols.empty() && !fSDKPaths.empty() ) {
+		char path[PATH_MAX];
+		strlcpy(path , fSDKPaths.front(), sizeof(path));
+		strlcat(path , "/AppleInternal/OrderFiles/", sizeof(path));
+		strlcat(path , fFinalName, sizeof(path));
+		strlcat(path , ".order", sizeof(path));
+		FileInfo info(*this);
+		if ( info.checkFileExists(*this, path) )
+			parseOrderFile(path, false);
+	}
+
+	// Use V2 shared cache info when targeting newer OSs and archs
+	if ( fSharedRegionEligible
+		&& (platforms().minOS(ld::supportsSplitSegV2)
+			|| (fArchitecture == CPU_TYPE_ARM64)
+#if SUPPORT_ARCH_arm64_32
+			|| (fArchitecture == CPU_TYPE_ARM64_32)
+#endif
+			) ) {
 		fSharedRegionEncodingV2 = true;
-		if ( platforms().contains(ld::Platform::macOS) && (fArchitecture == CPU_TYPE_X86_64) ) {
+		if ( fSharedRegionEncodingV2 && (fArchitecture == CPU_TYPE_I386) ) {
+			// Disable V2 on i386 as its not qualififed yet.
+			fSharedRegionEncodingV2 = false;
+		} else if ( platforms().contains(ld::Platform::macOS) && (fArchitecture == CPU_TYPE_X86_64) && !fKernel ) {
 			fSharedRegionEncodingV2 = false;
 			// <rdar://problem/40600799> use v2 for stable Swift dylibs in /usr/lib/swift/
 			if ( strncmp(this->installPath(), "/usr/lib/swift/", 15) == 0 )
@@ -4859,10 +5298,13 @@ void Options::reconfigureDefaults()
 					break;
 				}
 			}
-		}
-		if ( fSharedRegionEncodingV2 && (fArchitecture == CPU_TYPE_I386) ) {
-			// Disable V2 on i386 as its not qualififed yet.
-			fSharedRegionEncodingV2 = false;
+			// <rdar://problem/61357465> Enable split seg V2 in macOS when using dirty data
+			if ( !fSymbolsMovesData.empty() || !fSymbolsMovesAXMethodLists.empty() )
+				fSharedRegionEncodingV2 = true;
+
+			// Enable V2 when then user requested -data_const
+			if ( fUseDataConstSegmentForceOn )
+				fSharedRegionEncodingV2 = true;
 		}
 		fIgnoreOptimizationHints = true;
 	}
@@ -4877,12 +5319,45 @@ void Options::reconfigureDefaults()
 		// automatically use __DATA_CONST in shared dylibs when V2 is in use
 		fUseDataConstSegment = true;
 	}
-	
+
+#if SUPPORT_ARCH_arm64e
+	if ( (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E) ) {
+		// use __AUTH_DATA when targetting the arm64e shared cache
+		if ( !fUseAuthDataSegmentForceOff && fSharedRegionEligible && (fOutputKind == Options::kDynamicLibrary) ) {
+			fUseAuthDataSegment = true;
+			if ( (fOutputKind == Options::kDynamicLibrary) && (fDylibInstallName != NULL) ) {
+				// Don't add __AUTH to libxpc for now until their range check is fixed
+				if ( strncmp(fDylibInstallName, "/usr/lib/system/libxpc", 22) == 0 )
+					fUseAuthDataSegment = false;
+				// Don't add __AUTH to liblibdispatch for now until their range check is fixed
+				if ( strncmp(fDylibInstallName, "/usr/lib/system/libdispatch", 27) == 0 )
+					fUseAuthDataSegment = false;
+				if ( strncmp(fDylibInstallName, "/usr/lib/system/introspection/libdispatch", 41) == 0 )
+					fUseAuthDataSegment = false;
+			}
+		}
+	}
+#endif
 
 	// TEMP until <rdar://problem/45656620&45656620> are fixed
 	if ( (fFinalName != NULL) && ((strcmp(fFinalName, "/usr/libexec/locationd") == 0) || (strcmp(fFinalName, "/usr/libexec/terminusd") == 0)) ) {
 		fUseDataConstSegment = false;
 	}
+
+	// decide if __objc_selrefs is in __DATA or __DATA_CONST
+	if ( fConstSelectorRefsForceOff ) {
+		fConstSelectorRefs = false;
+	}
+	else if ( fConstSelectorRefsForceOn ) {
+		fConstSelectorRefs = fUseDataConstSegment;
+	}
+	else {
+		// Darling: off unless asked for, as in ld64-512.4
+		fConstSelectorRefs = false;
+	}
+
+	// Darling: off, as in ld64-512.4 (upstream: 2023 platforms and later)
+	fConstClassRefs = false;
 
 	if ( fUseDataConstSegment ) {
 		addSectionRename("__DATA", "__got",				"__DATA_CONST", "__got");
@@ -4893,27 +5368,42 @@ void Options::reconfigureDefaults()
 		addSectionRename("__DATA", "__nl_symbol_ptr",	"__DATA_CONST", "__nl_symbol_ptr");
 		addSectionRename("__DATA", "__const",			"__DATA_CONST", "__const");
 		addSectionRename("__DATA", "__cfstring",		"__DATA_CONST", "__cfstring");
+		addSectionRename("__DATA", "__objc_intobj",		"__DATA_CONST", "__objc_intobj");
+		addSectionRename("__DATA", "__objc_floatobj",	"__DATA_CONST", "__objc_floatobj");
+		addSectionRename("__DATA", "__objc_doubleobj",	"__DATA_CONST", "__objc_doubleobj");
+		addSectionRename("__DATA", "__objc_dataobj",	"__DATA_CONST", "__objc_dataobj");
+		addSectionRename("__DATA", "__objc_dateobj",	"__DATA_CONST", "__objc_dateobj");
+		addSectionRename("__DATA", "__objc_dictobj",	"__DATA_CONST", "__objc_dictobj");
+		addSectionRename("__DATA", "__objc_arrayobj",	"__DATA_CONST", "__objc_arrayobj");
+		addSectionRename("__DATA", "__objc_arraydata",	"__DATA_CONST", "__objc_arraydata");
 		addSectionRename("__DATA", "__mod_init_func",   "__DATA_CONST", "__mod_init_func");
 		addSectionRename("__DATA", "__mod_term_func",   "__DATA_CONST", "__mod_term_func");
 		addSectionRename("__DATA", "__objc_classlist",  "__DATA_CONST", "__objc_classlist");
 		addSectionRename("__DATA", "__objc_nlclslist",	"__DATA_CONST", "__objc_nlclslist");
 		addSectionRename("__DATA", "__objc_catlist",	"__DATA_CONST", "__objc_catlist");
+		addSectionRename("__DATA", "__objc_catlist2",	"__DATA_CONST", "__objc_catlist2");
 		addSectionRename("__DATA", "__objc_nlcatlist",	"__DATA_CONST", "__objc_nlcatlist");
 		addSectionRename("__DATA", "__objc_protolist",	"__DATA_CONST", "__objc_protolist");
 		addSectionRename("__DATA", "__objc_imageinfo",	"__DATA_CONST", "__objc_imageinfo");
+		addSectionRename("__DATA", "__const_cfobj2",    "__DATA_CONST", "__const_cfobj2");
 		if ( fSharedRegionEligible ) {
 			// these sections are not really read-only, except in the dyld cache (for now)
 			addSectionRename("__DATA", "__la_symbol_ptr",	"__DATA_CONST", "__la_symbol_ptr");
 			addSectionRename("__DATA", "__objc_const",	    "__DATA_CONST", "__objc_const");
 		}
+		if ( fConstSelectorRefs ) {
+			addSectionRename("__DATA", "__objc_selrefs",    "__DATA_CONST", "__objc_selrefs");
+		}
+		if ( fConstClassRefs ) {
+			addSectionRename("__DATA", "__objc_classrefs",  "__DATA_CONST", "__objc_classrefs");
+			addSectionRename("__DATA", "__objc_superrefs",  "__DATA_CONST", "__objc_superrefs");
+			addSectionRename("__DATA", "__objc_protorefs",  "__DATA_CONST", "__objc_protorefs");
+		}
 	}
 	if ( fUseTextExecSegment ) {
 		addSectionRename("__TEXT", "__text",				"__TEXT_EXEC", "__text");
 		addSectionRename("__TEXT", "__stubs",				"__TEXT_EXEC", "__stubs");
-	}
-	// <rdar://problem/49907181> automatically move thread local data to __DATA_DIRTY if dirty data is in use
-	if ( fSharedRegionEncodingV2 && fUseDataConstSegment ) {
-		addSectionRename("__DATA", "__thread_vars",	        "__DATA_DIRTY", "__thread_vars");
+		addSectionRename("__TEXT", "__auth_stubs",			"__TEXT_EXEC", "__auth_stubs");
 	}
 
 	// <rdar://problem/5366363> -r -x implies -S
@@ -4929,6 +5419,9 @@ void Options::reconfigureDefaults()
 		case CPU_TYPE_I386:		
 		case CPU_TYPE_X86_64:		
 		case CPU_TYPE_ARM64:		
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:		
+#endif
 			switch ( fOutputKind ) {
 				case Options::kObjectFile:
 				case Options::kStaticExecutable:
@@ -4967,18 +5460,27 @@ void Options::reconfigureDefaults()
 				fRemoveDwarfUnwindIfCompactExists = false;
 			}
 			break;
-		case CPU_TYPE_POWERPC:
-		case CPU_TYPE_POWERPC64:
+
+		// FIXME: Disable compact unwind for now.
+		case CPU_TYPE_RISCV32:
 			fAddCompactUnwindEncoding = false;
 			fRemoveDwarfUnwindIfCompactExists = false;
 			break;
+
 		case 0:
 			// if -arch is missing, assume we don't want compact unwind info
 			fAddCompactUnwindEncoding = false;
 			break;
 	}
+
+	// rdar://123947731 (ld should discard unwind information for sepOS binaries)
+	if ( platforms().contains(ld::Platform::sepOS) ) {
+		fAddCompactUnwindEncoding = false;
+		fRemoveDwarfUnwindIfCompactExists = false;
+		fRemoveDwarfUnwindSections = true;
+	}
 		
-	// only iOS executables should be encryptable
+	// only iOS/tvOS/watchOS executables should be encryptable
 	switch ( fOutputKind ) {
 		case Options::kObjectFile:
 		case Options::kDyld:
@@ -4996,8 +5498,17 @@ void Options::reconfigureDefaults()
 				fEncryptable = false;
 			break;
 	}
-	if ( (fArchitecture != CPU_TYPE_ARM) && (fArchitecture != CPU_TYPE_ARM64)
-         )
+	ld::PlatformSet encryptablePlatforms ( {
+			ld::Platform::iOS,
+			ld::Platform::tvOS,
+			ld::Platform::watchOS,
+			ld::Platform::xrOS,
+			ld::Platform::driverKit
+	} );
+	bool noEncryptablePlatforms = std::none_of(encryptablePlatforms.begin(), encryptablePlatforms.end(), [this](ld::Platform p) {
+		return platforms().contains(p);
+	} );
+	if ( noEncryptablePlatforms )
 		fEncryptable = false;
 	if ( fEncryptableForceOn )
 		fEncryptable = true;
@@ -5009,22 +5520,6 @@ void Options::reconfigureDefaults()
 	if ( fOutputKind == Options::kDyld ) 
 		fAutoOrderInitializers = false;
 		
-		
-	// disable __data ordering for some output kinds
-	switch ( fOutputKind ) {
-		case Options::kObjectFile:
-		case Options::kDyld:
-		case Options::kStaticExecutable:
-		case Options::kPreload:
-		case Options::kKextBundle:
-			fOrderData = false;
-			break;
-		case Options::kDynamicExecutable:
-		case Options::kDynamicLibrary:
-		case Options::kDynamicBundle:
-			break;
-	}
-	
 	// only use compressed LINKEDIT for final linked images
 	switch ( fOutputKind ) {
 		case Options::kDynamicExecutable:
@@ -5035,6 +5530,7 @@ void Options::reconfigureDefaults()
 			// arm64e has support for compressed LINKEDIT.
 			if ( (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E) )
 				break;
+			[[clang::fallthrough]];
 		case Options::kPreload:
 		case Options::kStaticExecutable:
 		case Options::kObjectFile:
@@ -5058,12 +5554,28 @@ void Options::reconfigureDefaults()
 			fEnforceDylibSubtypesMatch = false;
 			break;
 		case CPU_TYPE_I386:
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+#endif
 			fEnforceDylibSubtypesMatch = false;
 			break;
 		case CPU_TYPE_POWERPC:
 		case CPU_TYPE_POWERPC64:
 			fEnforceDylibSubtypesMatch = false;
 			break;
+	}
+
+	if ( fAllowCpuSubtypeMismatchesForceOn ) {
+		if ( fAllowCpuSubtypeMismatchesForceOff ) {
+			// <rdar://problem/70820120> If -allow_sub_type_mismatches is specified on
+			// the command line, that has priority.
+			warning("-allow_sub_type_mismatches overrides LD_DYLIB_CPU_SUBTYPES_MUST_MATCH");
+		}
+		fAllowCpuSubtypeMismatches = true;
+	}
+	else if ( fAllowCpuSubtypeMismatchesForceOff ) {
+		fAllowCpuSubtypeMismatches = false;
+		fEnforceDylibSubtypesMatch = true;
 	}
 		
 		
@@ -5117,7 +5629,11 @@ void Options::reconfigureDefaults()
 				case Options::kPreload:
 				case Options::kStaticExecutable:
 				case Options::kObjectFile:
+					break;
 				case Options::kKextBundle:
+					// kext's with chained fixups should get authenticated stubs
+					if ( platforms().minOS(ld::version2021Fall) )
+						fUseAuthenticatedStubs = true;
 					break;
 			}
 			switch ( fOutputKind ) {
@@ -5126,12 +5642,19 @@ void Options::reconfigureDefaults()
 				case Options::kDynamicLibrary:
 				case Options::kObjectFile:
 				case Options::kDynamicBundle:
-				case Options::kKextBundle:
 					fSupportsAuthenticatedPointers = true;
 					break;
+				case Options::kKextBundle:
+					fSupportsAuthenticatedPointers = true;
+					fSupportPackingText = true;
+					break;
 				case Options::kStaticExecutable:
+					fSupportsAuthenticatedPointers = fKernel || fMakeChainedFixupsSection;
+					fSupportPackingText = fKernel;
+					break;
 				case Options::kPreload:
-					fSupportsAuthenticatedPointers = false;
+					// preload only support authentication with -fixup_chains_section
+					fSupportsAuthenticatedPointers = fMakeChainedFixupsSection; 
 					break;
 			}
 		}
@@ -5168,22 +5691,146 @@ void Options::reconfigureDefaults()
 		}
 	}
 
-	switch ( fOutputKind ) {
-		case Options::kDynamicExecutable:
-		case Options::kDynamicLibrary:
-		case Options::kDynamicBundle:
-			if ( platforms().minOS(ld::supportsChainedFixups) && (fArchitecture != CPU_TYPE_I386) ) {
-				//fMakeChainedFixups = true;
+	bool preloadSlidable = (fOutputKind == Options::kPreload) && fPIEOnCommandLine;
+
+	if ( fMakeChainedFixupsForceOn ) {
+		// If somebody specified -fixup_chains on the command line, that
+		// has precendence.
+		fMakeChainedFixups = true;
+
+		// <rdar://91005988> Make -fixup_chains* options imply -pie unless
+		// explicitly disabled with -no_pie
+		if ( !fDisablePositionIndependentExecutable ) {
+			switch ( fOutputKind ) {
+				case Options::kPreload:
+					preloadSlidable = true;
+					[[clang::fallthrough]];
+				case Options::kStaticExecutable:
+				case Options::kDynamicExecutable:
+					fPositionIndependentExecutable = true;
+					break;
+				default:
+					break;
 			}
-			break;
-		case Options::kDyld:
-		case Options::kStaticExecutable:
-		case Options::kPreload:
-			break;
-		case Options::kObjectFile:
-		case Options::kKextBundle:
-			break;
+		}
 	}
+	else if ( fMakeChainedFixupsForceOff ) {
+		// If somebody specified -no_fixup_chains on the command line, that
+		// has precendence.
+		fMakeChainedFixups = false;
+	}
+#if 0 // Darling: off unless asked for, as in ld64-512.4, until turned on by its own change
+	// <rdar://problem/49851380> adopt chained fixups for all architectures
+	// <rdar://problem/85572905> (Backdeploy chained fixups to 13.4)
+	else if ( platforms().minOS(ld::supportsChainedFixups) ) {
+
+		// By default, enable everywhere.
+		fMakeChainedFixups = true;
+
+
+		// rdar://75208597 Disable fixups for i386.
+		if ( fArchitecture == CPU_TYPE_I386 ) {
+			fMakeChainedFixups = false;
+		}
+
+		// Chained fixups don't work when the output is a relocatable.
+		if ( fOutputKind == Options::kObjectFile) {
+			fMakeChainedFixups = false;
+		}
+
+		// arm64e kernel gets chained fixups
+		if ( fOutputKind == Options::kStaticExecutable ) {
+			if ( !(fKernel && (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E)) ) {
+				fMakeChainedFixups = false;
+			}
+		}
+
+		// Also disable for `-preload`
+		if ( fOutputKind == Options::kPreload ) {
+			fMakeChainedFixups = false;
+		}
+
+		// main executables might be tools and might need to run on older builders.
+		// 2022 and beyond get chained fixups for x86_64 executables
+		if ( ! platforms().minOS(ld::version2022Fall) ) {
+			if ( (fOutputKind == Options::kDynamicExecutable) && (fArchitecture == CPU_TYPE_X86_64) && platforms().contains(ld::Platform::macOS) ) {
+				fMakeChainedFixups = false;
+			}
+		}
+
+		// <rdar://problem/70777415> Disable chained fixups for kext(s).
+		if ( fOutputKind == Options::kKextBundle ) {
+			if ( !((fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E)) ) {
+				fMakeChainedFixups = false;
+			}
+		}
+
+		// Disable for the simulator dylibs that have to backdeploy to old OSes for 2022 and beyond
+		// This is only a problem for x86_64.  arm64e simulator support dylibs should always have chained fixups
+		if ( platforms().minOS(ld::version2022Fall) ) {
+			if ( fSimulatorSupportDylib && (fArchitecture == CPU_TYPE_X86_64) ) {
+				fMakeChainedFixups = false;
+			}
+		}
+		// Disable for simulator-related code for 2021.
+		else {
+			if ( (fOutputKind == Options::kDynamicLibrary) || (fOutputKind == Options::kDynamicBundle) ) {
+				if ( targetIOSSimulator() || fSimulatorSupportDylib ) {
+					fMakeChainedFixups = false;
+				}
+			}
+		}
+
+		// <rdar://problem/102088753> chained fixups and undefined_dynamic_lookup aren't compatible
+		if ( fMakeChainedFixups && dyldLoadsOutput() && fUndefinedTreatment == kUndefinedDynamicLookup ) {
+			fMakeChainedFixups = false;
+		}
+	}
+	else {
+		switch ( fOutputKind ) {
+			case Options::kDynamicExecutable:
+				// don't use chained fixups for macOS main executables because they might be tools just run during build
+				if ( platforms().minOS(ld::supportsChainedFixups) && (fArchitecture != CPU_TYPE_I386) && !targetIOSSimulator() && !platforms().contains(ld::Platform::macOS) ) {
+					// first arm64e, later all arches
+					if ( (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E) )
+						fMakeChainedFixups = true;
+				}
+				break;
+			case Options::kDynamicLibrary:
+			case Options::kDynamicBundle:
+				if ( platforms().minOS(ld::supportsChainedFixups) && (fArchitecture != CPU_TYPE_I386) && !targetIOSSimulator() && !fSimulatorSupportDylib ) {
+					// first arm64e, later all arches
+					if ( (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E) )
+						fMakeChainedFixups = true;
+				}
+				break;
+			case Options::kStaticExecutable:
+				if ( fKernel && (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E) ) {
+					if ( platforms().minOS(ld::version2020Fall) )
+						fMakeChainedFixups = true;
+				}
+				break;
+			case Options::kDyld:
+			case Options::kPreload:
+				break;
+			case Options::kObjectFile:
+				break;
+			case Options::kKextBundle:
+				if ( (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E) ) {
+					if ( platforms().minOS(ld::version2020Fall) )
+						fMakeChainedFixups = true;
+				}
+				break;
+		}
+	}
+#endif
+
+	if ( fMakeRebaseSection ) {
+		if ( (fOutputKind != kPreload) || ((fArchitecture != CPU_TYPE_ARM) && (fArchitecture != CPU_TYPE_RISCV32)) )
+			throw "-rebase_section can only be used with 32-bit arm and -preload output type";
+		fAllowTextRelocs = true;
+	}
+
 	if ( fMakeChainedFixups ) {
 		fMakeCompressedDyldInfo = false;
 		fNoLazyBinding = true;
@@ -5191,6 +5838,24 @@ void Options::reconfigureDefaults()
 		fMakeCompressedDyldInfoForceOff = true;
 	}
 
+	// <rdar://problem/54324757> Mark all 2020 binaries are no longer using lazy bind
+#if 0 // Darling: i386 slices target 11.0 and keep lazy binding, as in ld64-512.4
+	if ( (fArchitecture == CPU_TYPE_I386) && !targetIOSSimulator() && platforms().minOS(ld::version2020Fall) )
+		fNoLazyBinding = true;
+#endif
+
+	// <rdar://problem/56786313> Also mark all simulator support binaries as no lazy bind
+	if ( fSimulatorSupportDylib )
+		fNoLazyBinding = true;
+
+	// <rdar://problem/29241917> transform __DATA, __mod_init_funcs to __TEXT offsets
+	// enable init-offsets by default only for userspace programs
+	// firmware can opt-in explicitly using -init_offsets option
+	if ( dyldLoadsOutput() && fMakeChainedFixups )
+		fMakeInitializersIntoOffsets = true;
+
+	if ( fPIEOnCommandLine && fDisablePositionIndependentExecutable )
+		throw "-pie and -no_pie can't be used together";
 
 	// Weak binding requires that if we want to use linked list binding, we must
 	// also be using no lazy binding.
@@ -5206,7 +5871,7 @@ void Options::reconfigureDefaults()
 
 	// armv7 for iOS4.3 defaults to PIE
 	if ( (fArchitecture == CPU_TYPE_ARM) 
-		&& fArchSupportsThumb2
+		&& (fArchThumb2Support == Thumb2Support::all)
 		&& (fOutputKind == kDynamicExecutable)
 		&& (platforms().contains(ld::Platform::watchOS) || platforms().minOS(ld::iOS_4_3)) ) {
 			fPositionIndependentExecutable = true;
@@ -5216,16 +5881,28 @@ void Options::reconfigureDefaults()
 	if ( (fArchitecture == CPU_TYPE_X86_64) && (fOutputKind == kDynamicExecutable) && (platforms().minOS(ld::mac10_6) || platforms().contains(ld::Platform::iOSMac)) )
 		fPositionIndependentExecutable = true;
 
+	// <rdar://problem/55348074> dext processes should be PIE
+	if ( (fOutputKind == kDynamicExecutable) && platforms().contains(ld::Platform::driverKit) )
+		fPositionIndependentExecutable = true;
+
 	// Simulator defaults to PIE
 	if ( targetIOSSimulator() && (fOutputKind == kDynamicExecutable) )
 		fPositionIndependentExecutable = true;
+
+
 
 	// -no_pie anywhere on command line disable PIE
 	if ( fDisablePositionIndependentExecutable )
 		fPositionIndependentExecutable = false;
 
+	if ( fDisablePositionIndependentExecutable && platforms().minOS(ld::supportsChainedFixups) && (fOutputKind == kDynamicExecutable) )
+		warning("-no_pie is deprecated when targeting new OS versions");
+
 	// arm64 is always PIE
 	if ( ((fArchitecture == CPU_TYPE_ARM64)
+#if SUPPORT_ARCH_arm64_32
+          || (fArchitecture == CPU_TYPE_ARM64_32)
+#endif
           )
         && (fOutputKind == kDynamicExecutable) ) {
 		fPositionIndependentExecutable = true;
@@ -5243,7 +5920,7 @@ void Options::reconfigureDefaults()
 			fOutputSlidable = fPositionIndependentExecutable;
 			break;
 		case Options::kPreload:
-			fOutputSlidable = fPIEOnCommandLine;
+			fOutputSlidable = preloadSlidable;
 			break;
 		case Options::kDyld:
 		case Options::kDynamicLibrary:
@@ -5268,6 +5945,9 @@ void Options::reconfigureDefaults()
 			fVersionLoadCommand = false;
 			break;
 		case Options::kStaticExecutable:
+			if ( fVersionLoadCommandForcedOn )
+				fVersionLoadCommand = true;
+			break;
 		case Options::kPreload:
 		case Options::kKextBundle:
 			if ( fVersionLoadCommandForcedOn )
@@ -5281,7 +5961,8 @@ void Options::reconfigureDefaults()
 				fVersionLoadCommand = true;
 			break;
 	}
-	
+
+
 	// support re-export of individual symbols in MacOSX 10.7 and iOS 4.2
 	if ( (fOutputKind == kDynamicLibrary) && platforms().minOS(ld::version2010) )
 		fCanReExportSymbols = true;
@@ -5312,8 +5993,12 @@ void Options::reconfigureDefaults()
 		case Options::kDynamicExecutable:
 			if ( platforms().contains(ld::Platform::driverKit) )
 				break;
-			// <rdar://problem/16310363> Linker should look for "_main" not "start" when building for sim regardless of min OS
-			if ( platforms().minOS(ld::version2012) ) {
+			// <rdar://problem/16310363> Look for "_main" not "start" when building for all recent OS versions and architectures
+			if ( platforms().minOS(ld::version2012) || (fArchitecture == CPU_TYPE_ARM64)
+		#if SUPPORT_ARCH_arm64_32
+													|| (fArchitecture == CPU_TYPE_ARM64_32)
+		#endif
+			) {
 				fEntryPointLoadCommand = true;
 				if ( fEntryName == NULL )
 					fEntryName = "_main";
@@ -5337,7 +6022,8 @@ void Options::reconfigureDefaults()
 		case Options::kStaticExecutable:
 		case Options::kPreload:
 		case Options::kDyld:
-			fNeedsThreadLoadCommand = true;
+			//fNeedsThreadLoadCommand = true;
+			fNeedsThreadLoadCommand = (fArchitecture != CPU_TYPE_RISCV32); // FIXME when thread struct is defined for riscv
 			if ( fEntryName == NULL ) 
 				fEntryName = "start";  // Perhaps these should have no default and require -e
 			break;
@@ -5393,10 +6079,10 @@ void Options::reconfigureDefaults()
 		if ( !fPlatfromVersionCmdFound && (fSDKPaths.size() > 0) ) {
 			const char* sdkPath = fSDKPaths.front();
 			const char* end = &sdkPath[strlen(sdkPath)-1];
-			while ( !isdigit(*end) && (end > sdkPath) )
+			while ( (end > sdkPath) && !isdigit(*end) )
 				--end;
 			const char* start = end-1;
-			while ( (isdigit(*start) || (*start == '.')) && (start > sdkPath))
+			while ( (start > sdkPath) && (isdigit(*start) || (*start == '.')) )
 				--start;
 			char sdkVersionStr[32];
 			int len = end-start+1;
@@ -5412,10 +6098,10 @@ void Options::reconfigureDefaults()
 			}
 		}
 
-		// if no version was explicitly set on the commandline or by an environemt variable, and the
+		// if no version was explicitly set on the commandline or by an environment variable, and the
 		// the platform is macOS then set the min version to the current
 		if ( !fPlatfromVersionCmdFound && !inferredFromSDKpath && (fSDKVersion == 0) && platforms().contains(ld::Platform::macOS)
-			&& !(getenv("RC_ProjectName") && getenv("MACOSX_DEPLOYMENT_TARGET")) ) {
+			&& !(getenv("RC_ProjectName") && getenv("MACOSX_DEPLOYMENT_TARGET")) && (fOutputKind != Options::kObjectFile) ) {
 #ifdef __APPLE__ // ld64-port
 			int mib[2] = { CTL_KERN, KERN_OSRELEASE };
 			char kernVersStr[100];
@@ -5446,7 +6132,7 @@ void Options::reconfigureDefaults()
   
 	// <rdar://problem/12258065> ARM64 needs 16KB page size for user land code
 	// <rdar://problem/15974532> make armv7[s] use 16KB pages in user land code for iOS 8 or later
-	if ( fSegmentAlignment == LD_PAGE_SIZE ) {
+	if ( !fForceAlignment ) {
 		switch ( fOutputKind ) {
 			case Options::kDynamicExecutable:
 			case Options::kDynamicLibrary:
@@ -5454,16 +6140,25 @@ void Options::reconfigureDefaults()
 			case Options::kDyld:
 				// <rdar://problem/14676611> 16KB segments for arm64 kexts
 				if ( (fArchitecture == CPU_TYPE_ARM64)
+#if SUPPORT_ARCH_arm64_32
+                      || (fArchitecture == CPU_TYPE_ARM64_32)
+#endif
                      || (fArchitecture == CPU_TYPE_ARM) ) {
 					fSegmentAlignment = 4096*4;
 				}
 				break;
 			case Options::kStaticExecutable:
 			case Options::kKextBundle:
+				// <rdar://problem/66078724> Kernel images built for x86_64 have 16k aligned segments
+				if ( fArchitecture == CPU_TYPE_X86_64 )
+					fSegmentAlignment = 4096;
 				// <rdar://problem/14676611> 16KB segments for arm64 kexts
-				if ( fArchitecture == CPU_TYPE_ARM64 ) {
+				if ( fArchitecture == CPU_TYPE_ARM64 )
 					fSegmentAlignment = 4096*4;
-				}
+#if SUPPORT_ARCH_arm64_32
+				if ( fArchitecture == CPU_TYPE_ARM64_32 )
+					fSegmentAlignment = 4096*4;
+#endif
 				break;
 			case Options::kObjectFile:
 				break;
@@ -5474,7 +6169,18 @@ void Options::reconfigureDefaults()
 		}
 	}
 
+	if ( !fForceAlignment ) {
+		// Reset the alignment for firmware, unless specified with -segalign.
+	   if ( armFirmwareVariant() ) {
+		   warning("resetting alignment for arm firmware");
+		   fSegmentAlignment = 32;
+	   }
 
+	   // <rdar://problem/88108510>
+	   if ( platforms().contains(ld::Platform::sepOS) && (fArchitecture == CPU_TYPE_ARM) ) {
+		   fSegmentAlignment = 4096;
+	   }
+	}
 
 	// <rdar://problem/13624134> linker should not convert dwarf unwind if .o file has compact unwind section
 	switch ( fOutputKind ) {
@@ -5502,7 +6208,7 @@ void Options::reconfigureDefaults()
 			fKeepDwarfUnwind = true;
 			break;
 	}
-	
+
 	// Make sure -image_base matches alignment
 	uint64_t alignedBaseAddress = (fBaseAddress+fSegmentAlignment-1) & (-fSegmentAlignment);
 	if ( alignedBaseAddress != fBaseAddress ) {
@@ -5510,62 +6216,31 @@ void Options::reconfigureDefaults()
 		fBaseAddress = alignedBaseAddress;
 	}
 
-	// If -dirty_data_list not specified, look in $SDKROOT/AppleInternal/DirtyDataFiles/<dylib>.dirty for dirty data list
-	if ( fSymbolsMovesData.empty() && fUseDataConstSegment && ( fDylibInstallName != NULL) && !fSDKPaths.empty() ) {
-		const char* dylibLeaf = strrchr(fDylibInstallName, '/');
-		if ( dylibLeaf ) {
-			char path[PATH_MAX];
-			strlcpy(path , fSDKPaths.front(), sizeof(path));
-			strlcat(path , "/AppleInternal/DirtyDataFiles", sizeof(path));
-			strlcat(path , dylibLeaf, sizeof(path));
-			strlcat(path , ".dirty", sizeof(path));
-			FileInfo info;
-			if ( info.checkFileExists(*this, path) )
-				addSymbolMove("__DATA_DIRTY", path, fSymbolsMovesData, "-dirty_data_list");
+	// <rdar://problem/72143464>
+	if ( fBaseAddress && fPositionIndependentExecutable ) {
+		switch ( fOutputKind ) {
+			case Options::kPreload:
+			case Options::kStaticExecutable:
+				break;
+			default:
+				warning("Linking with PIE, -image_base will be ignored");
+				fBaseAddress = 0;
+				break;
 		}
 	}
 
-	// <rdar://problem/48979517> if aliases are used with dirty data, allow alias to do the move
-	if ( !fSymbolsMovesData.empty() && !fAliases.empty() ) {
-		for (const AliasPair& pair : fAliases) {
-			for (SymbolsMove& moveInfo : fSymbolsMovesData) {
-				bool matchBecauseOfWildcard;
-				if ( moveInfo.symbols.contains(pair.alias, &matchBecauseOfWildcard) ) {
-					moveInfo.symbols.insert(pair.realName);
-				}
-			}
+	if ( fArchitecture == CPU_TYPE_ARM ) {
+		// range check -seg1addr for ARM
+		if ( fBaseAddress > fMaxAddress ) {
+			warning("ignoring -seg1addr 0x%08llX.  Address out of range.", fBaseAddress);
+			fBaseAddress = 0;
 		}
 	}
 
-
-	// Look in $SDKROOT/AppleInternal/AccessibilityLinkerSymbols/<dylib>.axsymbols for objc-class names
-	if ( fUseDataConstSegment && (fDylibInstallName != NULL) && !fSDKPaths.empty() ) {
-		const char* dylibLeaf = strrchr(fDylibInstallName, '/');
-		if ( dylibLeaf ) {
-			char path[PATH_MAX];
-			strlcpy(path , fSDKPaths.front(), sizeof(path));
-			strlcat(path , "/AppleInternal/AccessibilityLinkerSymbols", sizeof(path));
-			strlcat(path , dylibLeaf, sizeof(path));
-			strlcat(path , ".axsymbols", sizeof(path));
-			FileInfo info;
-			if ( info.checkFileExists(*this, path) ) {
-				SymbolsMove tmp;
-				fSymbolsMovesAXMethodLists.push_back(tmp);
-				loadExportFile(path, ".axsymbols", fSymbolsMovesAXMethodLists.back().symbols);
-			}
-		}
-	}
-
-	// <rdar://problem/32138080> Automatically use OrderFiles found in the AppleInternal SDK
-	if ( (fFinalName != NULL) && fOrderedSymbols.empty() && !fSDKPaths.empty() ) {
-		char path[PATH_MAX];
-		strlcpy(path , fSDKPaths.front(), sizeof(path));
-		strlcat(path , "/AppleInternal/OrderFiles/", sizeof(path));
-		strlcat(path , fFinalName, sizeof(path));
-		strlcat(path , ".order", sizeof(path));
-		FileInfo info;
-		if ( info.checkFileExists(*this, path) )
-			parseOrderFile(path, false);
+	// <rdar://problem/47805298> building chained fixups should not allow a custom load address
+	if ( fMakeChainedFixups && dyldLoadsOutput() && fBaseAddress != 0 ) {
+			warning("prefered load addresses (-seg1addr) are disabled with chained fixups");
+			fBaseAddress = 0;
 	}
 
 	// <rdar://problem/20503811> Reduce the default alignment of structures/arrays to save memory in embedded systems
@@ -5577,7 +6252,7 @@ void Options::reconfigureDefaults()
 	}
 
 	// Add warnings for issues likely to cause OS verification issues
-	if ( fSharedRegionEligible && !fRPaths.empty() && !fDebugVariant ) {
+	if ( fSharedRegionEligible && !fRPaths.empty() ) {
 		// <rdar://problem/18719327> warn if -rpath is used with OS dylibs
 		warning("OS dylibs should not add rpaths (linker option: -rpath) (Xcode build setting: LD_RUNPATH_SEARCH_PATHS)");
 	}
@@ -5608,17 +6283,119 @@ void Options::reconfigureDefaults()
 
 	// warn by default for OS dylibs
 	if ( fInitializersTreatment == Options::kInvalid ) {
-		if ( fSharedRegionEligible && (fOutputKind == Options::kDynamicLibrary) && !fDebugVariant ) {
+		if ( fSharedRegionEligible && (fOutputKind == Options::kDynamicLibrary) ) {
 			fInitializersTreatment = Options::kWarning;
 		}
 		else
 			fInitializersTreatment = Options::kSuppress;
 	}
+	
+	// OS dylibs get unused-dylib-warning by default
+	if ( fWarnUnusedDylibsForceOn ) {
+		fWarnUnusedDylibs = true;
+	}
+	else if ( fWarnUnusedDylibsForceOff ) {
+		fWarnUnusedDylibs = false;
+	}
+	else {
+		fWarnUnusedDylibs = fSharedRegionEligible;
+	}
 
-	// <rdar://problem/29241917> transform __DATA, __mod_init_funcs to __TEXT offsets
-	if ( (fArchitecture == CPU_TYPE_ARM64) && (fSubArchitecture == CPU_SUBTYPE_ARM64E) ) {
-		// uncommment we runtime is ready
-		//fMakeInitializersIntoOffsets = true;
+	// rdar://124540589 (Allow projects to opt out of softlinking LTO symbols)
+	if ( fLTOSoftloadRuntimeSymbolsForceOn ) {
+		fLTOSoftloadRuntimeSymbols = true;
+	}
+	else if ( fLTOSoftloadRuntimeSymbolsForceOff ) {
+		fLTOSoftloadRuntimeSymbols = false;
+	}
+	else {
+		switch ( fOutputKind ) {
+			case Options::kDynamicExecutable:
+			case Options::kDynamicLibrary:
+			case Options::kDynamicBundle:
+			case Options::kDyld:
+			case Options::kKextBundle:
+			case Options::kObjectFile:
+				fLTOSoftloadRuntimeSymbols = false;
+				break;
+			case Options::kStaticExecutable:
+			case Options::kPreload:
+				fLTOSoftloadRuntimeSymbols = true;
+				break;
+		}
+	}
+
+	// targeting newer OSs gets you relative objc method lists
+	if ( fForceObjCRelativeMethodListsOn ) {
+		fUseObjCRelativeMethodLists = true;
+	}
+	else if ( fForceObjCRelativeMethodListsOff ) {
+		fUseObjCRelativeMethodLists = false;
+	}
+	else if ( !dyldLoadsOutput() ) {
+		// don't even look for objc in non-dynamic output
+		fUseObjCRelativeMethodLists = false;
+	}
+	else if ( (fOutputKind == Options::kDynamicExecutable) && (fArchitecture == CPU_TYPE_X86_64) ) {
+		// main executables might be tools and might need to run on older builders
+		fUseObjCRelativeMethodLists = false;
+	}
+	else {
+		// Darling: off unless asked for, as in ld64-512.4
+		fUseObjCRelativeMethodLists = false;
+	}
+
+	if ( fAdHocSignForceOn && (fOutputKind != Options::kObjectFile) ) { // -r output has no signature
+		fAdHocSign = true;
+	}
+	else if ( fAdHocSignForceOff ) {
+		fAdHocSign = false;
+	}
+#if 0 // Darling: off unless asked for, as in ld64-512.4
+	else {
+		// <rdar://problem/51911409> ad-hoc sign all userland arm64 macOS binaries
+		// <rdar://problem/66740790> ad-hoc sign all userland arm64 simulator binaries
+	    // <rdar://problem/84296384> (SEED: Linker-generated ad-hoc signature not added by linker when targeting Mac Catalyst)
+		if ( dyldLoadsOutput() && (fArchitecture == CPU_TYPE_ARM64) ) {
+			if ( platforms().contains(ld::Platform::macOS) || platforms().contains(ld::simulatorPlatforms)
+				 || platforms().contains(ld::Platform::iOSMac) )
+				fAdHocSign = true;
+		}
+	}
+#endif
+
+	// Turn on options related to reproducible builds.
+	if ( fReproducible ) {
+		fZeroModTimeInDebugMap = true;
+	}
+
+}
+
+
+static bool isModernPlatform(ld::Platform platform)
+{
+	switch (platform) {
+		case ld::Platform::unknown:
+		case ld::Platform::macOS:
+		case ld::Platform::iOSMac:
+			return false;
+
+		// Spell out all other platforms so the compiler notifies us "value not handled"
+		// when we add a new platform.
+		case ld::Platform::iOS:
+		case ld::Platform::iOS_simulator:
+		case ld::Platform::watchOS:
+		case ld::Platform::watchOS_simulator:
+		case ld::Platform::bridgeOS:
+		case ld::Platform::tvOS:
+		case ld::Platform::tvOS_simulator:
+		case ld::Platform::freestanding:
+		case ld::Platform::driverKit:
+		case ld::Platform::sepOS:
+		case ld::Platform::xrOS:
+		case ld::Platform::xrOS_simulator:
+			return true;
+
 	}
 }
 
@@ -5631,26 +6408,8 @@ void Options::checkIllegalOptionCombinations()
 			break;
 		case kUndefinedDynamicLookup: {
 			platforms().forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool &stop) {
-				switch (platform) {
-					case ld::Platform::macOS:
-						if ( fSharedRegionEligible )
-							warning("-undefined dynamic_lookup is incompatible with dyld share cache");
-						break;
-					case ld::Platform::iOSMac:
-					case ld::Platform::unknown:
-						break;
-					case ld::Platform::iOS:
-					case ld::Platform::iOS_simulator:
-					case ld::Platform::watchOS:
-					case ld::Platform::watchOS_simulator:
-					case ld::Platform::bridgeOS:
-					case ld::Platform::tvOS:
-					case ld::Platform::tvOS_simulator:
-					case ld::Platform::freestanding:
-					case ld::Platform::driverKit:
-						if ( fOutputKind != kKextBundle )
-							warning("-undefined dynamic_lookup is deprecated on %s", platformInfo(platform).printName);
-						break;
+				if ( isModernPlatform(platform) && fOutputKind != kKextBundle ) {
+					warning("-undefined dynamic_lookup is deprecated on %s", nameFromPlatform(platform));
 				}
 			});
 		} break;
@@ -5713,22 +6472,8 @@ void Options::checkIllegalOptionCombinations()
 	if ( fNameSpace != kTwoLevelNameSpace ) {
 		fFlatNamespace = true;
 		platforms().forEach(^(ld::Platform platform, uint32_t minVersion, uint32_t sdkVersion, bool &stop) {
-			switch (platform) {
-				case ld::Platform::unknown:
-				case ld::Platform::macOS:
-				case ld::Platform::iOSMac:
-					break;
-				case ld::Platform::iOS:
-				case ld::Platform::iOS_simulator:
-				case ld::Platform::watchOS:
-				case ld::Platform::watchOS_simulator:
-				case ld::Platform::bridgeOS:
-				case ld::Platform::tvOS:
-				case ld::Platform::tvOS_simulator:
-				case ld::Platform::driverKit:
-				case ld::Platform::freestanding:
-					warning("-flat_namespace is deprecated on %s", platformInfo(platform).printName);
-					break;
+			if ( isModernPlatform(platform) ) {
+				warning("-flat_namespace is deprecated on %s", nameFromPlatform(platform));
 			}
 		});
 	}
@@ -5740,6 +6485,9 @@ void Options::checkIllegalOptionCombinations()
 			case CPU_TYPE_I386:
 			case CPU_TYPE_POWERPC:
             case CPU_TYPE_ARM:
+#if SUPPORT_ARCH_arm64_32
+			case CPU_TYPE_ARM64_32:
+#endif
 				if ( fStackAddr > 0xFFFFFFFF )
 					throw "-stack_addr must be < 4G for 32-bit processes";
 				break;
@@ -5805,6 +6553,14 @@ void Options::checkIllegalOptionCombinations()
 					fStackAddr = 0x120000000;
 				}
 				break;
+#if SUPPORT_ARCH_arm64_32
+			case CPU_TYPE_ARM64_32:
+				if ( fStackSize > 0x20000000 )
+					throw "-stack_size must be < 512MB";
+				if ( fStackAddr == 0 )
+					fStackAddr = 0x2F000000;
+				break;
+#endif
 		}
 		if ( (fStackSize & (-fSegmentAlignment)) != fStackSize )
 			throwf("-stack_size must be multiple of segment alignment (%lldKB)", fSegmentAlignment/1024);
@@ -5917,16 +6673,18 @@ void Options::checkIllegalOptionCombinations()
 		case CPU_TYPE_X86_64:
 		case CPU_TYPE_ARM:
 		case CPU_TYPE_ARM64:
+#if SUPPORT_ARCH_arm64_32
+		case CPU_TYPE_ARM64_32:
+#endif
 			alterObjC1ClassNamesToObjC2 = true;
 			break;
 	}
 
 	// make sure all required exported symbols exist
 	std::vector<const char*> impliedExports;
-	for (NameSet::const_iterator it=fExportSymbols.regularBegin(); it != fExportSymbols.regularEnd(); ++it) {    // ld64-port: NameSet::iterator it -> NameSet::const_iterator it
-		const char* name = *it;
+	for (const char* name : fExportSymbols.regular()) {
 		const int len = strlen(name);
-		if ( (strcmp(&name[len-3], ".eh") == 0) || (strncmp(name, ".objc_category_name_", 20) == 0) ) {
+		if ( ((len > 3) && (strcmp(&name[len-3], ".eh") == 0)) || (strncmp(name, ".objc_category_name_", 20) == 0) ) {
 			// never export .eh symbols
 			warning("ignoring %s in export list", name);
 		}
@@ -5950,13 +6708,13 @@ void Options::checkIllegalOptionCombinations()
 	fExportSymbols.remove(fRemovedExports);
 	for (std::vector<const char*>::iterator it=impliedExports.begin(); it != impliedExports.end(); ++it) {
 		const char* name = *it;
-		fExportSymbols.insert(name);
+		fExportSymbols.insert(name, kAllowWildcards);
 		fInitialUndefines.push_back(name);
 	}
 
 	// make sure all required re-exported symbols exist
-	for (NameSet::const_iterator it=fReExportSymbols.regularBegin(); it != fReExportSymbols.regularEnd(); ++it) {    // ld64-port: NameSet::iterator it -> NameSet::const_iterator it
-		fInitialUndefines.push_back(*it);
+	for (const char* regularSym : fReExportSymbols.regular()) {
+		fInitialUndefines.push_back(regularSym);
 	}
 	
 	// make sure that -init symbol exists
@@ -5984,33 +6742,89 @@ void Options::checkIllegalOptionCombinations()
 		fInitialUndefines.push_back(it->realName);
 	}
 
-	// check custom segments
-	if ( fCustomSegmentAddresses.size() != 0 ) {
-		// verify no segment is in zero page
-		if ( fZeroPageSize != ULLONG_MAX ) {
-			for (std::vector<SegmentStart>::iterator it = fCustomSegmentAddresses.begin(); it != fCustomSegmentAddresses.end(); ++it) {
-				if ( it->address < fZeroPageSize )
-					throwf("-segaddr %s 0x%llX conflicts with -pagezero_size", it->name, it->address);
+	if ( fKernel ) {
+		if ( fOutputKind != Options::kStaticExecutable )
+			throwf("-kernel must be used with -static");
+	}
+
+	if ( fMakeChainedFixups ) {
+		switch ( fOutputKind ) {
+			case Options::kDynamicExecutable: {
+				constexpr uint64_t maxZeroPageSize = 0x100000000;
+				if (fZeroPageSize != ULLONG_MAX && fZeroPageSize > maxZeroPageSize) {
+					warning("-pagezero_size is too large, setting it to 4GB");
+					fZeroPageSize = maxZeroPageSize;
+				}
+				break;
 			}
-		}
-		// verify no duplicates
-		for (std::vector<SegmentStart>::iterator it = fCustomSegmentAddresses.begin(); it != fCustomSegmentAddresses.end(); ++it) {
-			for (std::vector<SegmentStart>::iterator it2 = fCustomSegmentAddresses.begin(); it2 != fCustomSegmentAddresses.end(); ++it2) {
-				if ( (it->address == it2->address) && (it != it2) )
-					throwf("duplicate -segaddr addresses for %s and %s", it->name, it2->name);
-			}
-			// a custom segment address of zero will disable the use of a zero page
-			if ( it->address == 0 )
-				fZeroPageSize = 0;
+			case Options::kDynamicLibrary:
+			case Options::kDynamicBundle:
+			case Options::kDyld:
+			case Options::kPreload:
+			case Options::kKextBundle:
+				break;
+			case Options::kStaticExecutable:
+				if ( !fKernel && !fMakeChainedFixupsSection )
+					throwf("to use chained fixups with static executables, use -fixup_chains_section");
+				break;
+			case Options::kObjectFile:
+				throwf("chained fixups cannot be used with relocatable object files");
 		}
 	}
 
+	// <rdar://problem/69436371> -pagezero_size is incompatible with iOS/tvOS
+	if ( fZeroPageSize != ULLONG_MAX ) {
+		if ( fOutputKind == kDynamicExecutable ) {
+			if ( platforms().contains(ld::Platform::iOS) || platforms().contains(ld::Platform::tvOS) ) {
+				warning("ignoring -pagezero_size, it's incompatible with the platform");
+				fZeroPageSize = ULLONG_MAX;
+			}
+			else if ( platforms().contains(ld::Platform::macOS) && (fZeroPageSize != 0x100000000ULL) && platforms().minOS(ld::mac13_0) ) {
+				warning("non-standard -pagezero_size is deprecated when targeting macOS 13.0 or later");
+			}
+		}
+	}
+
+	// <rdar://74399059> -pagezero_size silently ignored when not aligned
+	if (fZeroPageSize != ULLONG_MAX) {
+		if ( fZeroPageSize != 0 && (fZeroPageSize % fSegmentAlignment) != 0 ) {
+			fZeroPageSize = (fZeroPageSize & ~(fSegmentAlignment - 1)) + fSegmentAlignment;
+
+			warning("-pagezero_size not aligned, rounded up to: %#llx,"
+				" use -segalign to change the alignment", fZeroPageSize);
+		}
+	}
+
+	// check -pagezero_size compatibility with the output kind
+	switch ( fOutputKind ) {
+		case Options::kDynamicExecutable:
+		case Options::kStaticExecutable:
+			// -pagezero_size legal when building main executable
+			break;
+		case Options::kDynamicLibrary:
+		case Options::kDynamicBundle:
+		case Options::kObjectFile:
+		case Options::kDyld:
+		case Options::kPreload:
+		case Options::kKextBundle:
+			// zero page size not specified on command line, set default
+			// 0 for incompatible outputs
+			if ( fZeroPageSize == ULLONG_MAX )
+				fZeroPageSize = 0;
+			else if ( fZeroPageSize != 0 )
+				throw "-pagezero_size option can only be used when linking a main executable";
+	}
+
 	if ( fZeroPageSize == ULLONG_MAX ) {
-		// zero page size not specified on command line, set default
+		// zero page compatible with the output kind and size not set
+		// on command line, set default
 		switch (fArchitecture) {
 			case CPU_TYPE_I386:
 			case CPU_TYPE_POWERPC:
 			case CPU_TYPE_ARM:
+#if SUPPORT_ARCH_arm64_32
+			case CPU_TYPE_ARM64_32:
+#endif
 				// first 4KB for 32-bit architectures
 				fZeroPageSize = 0x1000;
 				break;
@@ -6031,25 +6845,31 @@ void Options::checkIllegalOptionCombinations()
 				fZeroPageSize = 0x1000;
 		}
 	}
-	else {
-		switch ( fOutputKind ) {
-			case Options::kDynamicExecutable:
-			case Options::kStaticExecutable:
-				// -pagezero_size size only legal when building main executable
-				break;
-			case Options::kDynamicLibrary:
-			case Options::kDynamicBundle:
-			case Options::kObjectFile:
-			case Options::kDyld:
-			case Options::kPreload:
-			case Options::kKextBundle:
-				if ( fZeroPageSize != 0 )
-					throw "-pagezero_size option can only be used when linking a main executable";
+
+	// check custom segments
+	if ( fCustomSegmentAddresses.size() != 0 ) {
+		// verify no segment is in zero page
+		if ( fZeroPageSize != ULLONG_MAX ) {
+			for (const SegmentStart& segStart : fCustomSegmentAddresses) {
+				if ( segStart.address < fZeroPageSize )
+					throwf("-segaddr %s 0x%llX conflicts with -pagezero_size", segStart.name, segStart.address);
+			}
+		}
+		// verify no duplicates
+		for (const SegmentStart& segStart : fCustomSegmentAddresses) {
+			for (const SegmentStart& segStart2 : fCustomSegmentAddresses) {
+				if ( (segStart.address == segStart2.address) && (&segStart != &segStart2) )
+					throwf("duplicate -segaddr addresses for %s and %s", segStart.name, segStart2.name);
+			}
+			// a custom segment address of zero will disable the use of a zero page
+			if ( segStart.address == 0 )
+				fZeroPageSize = 0;
 		}
 	}
 
-	// if main executable with custom base address, model zero page as custom segment
-	if ( (fOutputKind == Options::kDynamicExecutable) && (fBaseAddress != 0) && (fZeroPageSize != 0) ) {
+
+	// when using a custom base address or __TEXT segment, model zero page as a custom segment
+	if ( (fBaseAddress != 0 || hasCustomSegmentAddress("__TEXT")) && (fZeroPageSize != 0) ) {
 		SegmentStart seg;
 		seg.name = "__PAGEZERO";
 		seg.address = 0;;
@@ -6062,7 +6882,7 @@ void Options::checkIllegalOptionCombinations()
 
 	// can't use -rpath unless targeting 10.5 or later
 	if ( fRPaths.size() > 0 ) {
-		if ( !platforms().minOS(ld::version2008) )
+		if ( !platforms().minOS(ld::version2007Fall) ) // ld64-port: ld::version2008 -> ld::version2007Fall
 			throw "-rpath can only be used when targeting Mac OS X 10.5 or later";
 		switch ( fOutputKind ) {
 			case Options::kDynamicExecutable:
@@ -6103,14 +6923,19 @@ void Options::checkIllegalOptionCombinations()
 	}
 	
 	// check -read_only_relocs is not used with x86_64 or arm64
-	if ( fAllowTextRelocs ) {
-		if ( (fArchitecture == CPU_TYPE_X86_64) && (fOutputKind != kKextBundle) ) {
+	if ( fAllowTextRelocs && dyldOrKernelLoadsOutput() ) {
+		if ( (fArchitecture == CPU_TYPE_X86_64) && (fOutputKind != kKextBundle) && !fKernel ) {
 			warning("-read_only_relocs cannot be used with x86_64");
 			fAllowTextRelocs = false;
 		}
 		else if ( fArchitecture == CPU_TYPE_ARM64 ) {
 			warning("-read_only_relocs cannot be used with arm64");
 		}
+#if SUPPORT_ARCH_arm64_32
+		else if ( fArchitecture == CPU_TYPE_ARM64_32 ) {
+			warning("-read_only_relocs cannot be used with arm64_32");
+		}
+#endif
 	}
 	
 	// check -mark_auto_dead_strip is only used with dylibs
@@ -6141,7 +6966,7 @@ void Options::checkIllegalOptionCombinations()
 		throw "-dyld_env can only used used when created main executables";
 
 	// -segment_order can only be used with -preload or -static
-	if ( !fSegmentOrder.empty() && ((fOutputKind != Options::kPreload) && (fOutputKind != kStaticExecutable)) )
+	if ( !fSegmentOrder.empty() && ((fOutputKind != Options::kPreload) && (fOutputKind != kStaticExecutable) && !platforms().contains(ld::Platform::freestanding) && !platforms().contains(ld::Platform::sepOS)) )
 		throw "-segment_order can only used used with -preload output";
 
 	// warn about bitcode option combinations
@@ -6196,23 +7021,14 @@ void Options::checkIllegalOptionCombinations()
 	}
 
 	if (platforms().contains(ld::Platform::iOSMac) && !platforms().minOS(ld::iOS_13_0)) {
-		throwf("%s platform version must be at least 13.0", ld::platformInfo(ld::Platform::iOSMac).printName);
+		throwf("%s platform version must be at least 13.0", nameFromPlatform(ld::Platform::iOSMac));
 	}
 
 	// <rdar://problem/38155581> ld64 shouldn't allow final executables to have more than one version load command
 	if ( platforms().contains(ld::Platform::iOSMac) && platforms().contains(ld::Platform::macOS) ) {
-		if ( (fOutputKind != Options::kDynamicLibrary) && (fOutputKind != Options::kDynamicBundle) ) {
+		if ( (fOutputKind != Options::kDynamicLibrary) && (fOutputKind != Options::kDynamicBundle) && (fOutputKind != Options::kObjectFile) ) {
 			warning("Only dylibs and bundles can be zippered, changing output to be macOS only.");
 			fPlatforms.erase(ld::Platform::iOSMac);
-		}
-	}
-
-	for (const char* sdkPath : fSDKPaths) {
-		std::string possiblePath = std::string(sdkPath) + "/AppleInternal/";
-		struct stat statBuffer;
-		if ( stat(possiblePath.c_str(), &statBuffer) == 0 ) {
-			fInternalSDK = true;
-			break;
 		}
 	}
 
@@ -6224,63 +7040,46 @@ void Options::checkIllegalOptionCombinations()
 			warning("The i386 architecture is deprecated for macOS (remove from the Xcode build setting: ARCHS)");
 	}
 #endif
-
-	// <rdar://problem/47805298> building chained fixups should not allow a custom load address
-	if ( fMakeChainedFixups ) {
-		switch ( fOutputKind ) {
-			case Options::kDynamicExecutable:
-			case Options::kDynamicLibrary:
-			case Options::kDynamicBundle:
-			case Options::kDyld:
-				if ( fBaseAddress != 0 ) {
-					warning("prefered load addresses (-seg1addr) are disabled with chained fixups");
-					fBaseAddress = 0;
-				}
-				break;
-			case Options::kPreload:
-				break;
-			case Options::kStaticExecutable:
-				if ( !fMakeChainedFixupsSection )
-					throwf("to use chained fixups with static executables, use -fixup_chains_section");
-				break;
-			case Options::kObjectFile:
-				throwf("chained fixups cannot be used with relocatable object files");
-			case Options::kKextBundle:
-				throwf("chained fixups cannot be used with kext bundles");
-				break;
-		}
-	}
-
 }
 
 void Options::inferArchAndPlatform()
 {
 	// scan all input files, looking for a thin .o file.
 	// the first one found is presumably the architecture to link
-	uint8_t buffer[4096];
+	uint8_t buffer[0x4000];
 	for (const Options::FileInfo& fInfo : fInputFiles) {
 		int fd = ::open(fInfo.path, O_RDONLY, 0);
 		if ( fd != -1 ) {
 			struct stat stat_buf;
 			if ( fstat(fd, &stat_buf) != -1) {
 				ssize_t readAmount = stat_buf.st_size;
-				if ( 4096 < readAmount )
-					readAmount = 4096;
+				if ( 0x4000 < readAmount )
+					readAmount = 0x4000;
 				ssize_t amount = read(fd, buffer, readAmount);
 				::close(fd);
 				try {
 					if ( amount >= readAmount ) {
-						cpu_type_t    type;
-						cpu_subtype_t subtype;
-						ld::Platform  platform;
-						uint32_t	  minOsVersion;
-						if ( mach_o::relocatable::isObjectFile(buffer, amount, &type, &subtype, &platform, &minOsVersion) ) {
+						cpu_type_t    	type;
+						cpu_subtype_t 	subtype;
+						ld::VersionSet	platformsFound;
+						if ( mach_o::relocatable::isObjectFile(buffer, amount, &type, &subtype, platformsFound) ) {
 							if ( fArchitecture == 0 )
 								setInferredArch(type, subtype);
 							if ( platforms().empty() ) {
-								if ( platform == ld::Platform::unknown )
-									platform = ld::Platform::freestanding;
-								setInferredPlatform(platform, minOsVersion);
+								if ( platformsFound.empty() ) {
+									fPlatforms.insert(ld::PlatformVersion(ld::Platform::freestanding, 0, 0));
+								}
+								else {
+									fPlatforms = platformsFound;
+								}
+								// only use compressed LINKEDIT for:
+								//			Mac OS X 10.6 or later
+								//			iOS 3.1 or later
+								if ( !fMakeCompressedDyldInfo && platforms().minOS(ld::version2009) && !fMakeCompressedDyldInfoForceOff )
+									fMakeCompressedDyldInfo = true;
+								// Mac OS X 10.5 and iPhoneOS 2.0 support LC_REEXPORT_DYLIB
+								if ( platforms().minOS(ld::version2008) )
+									fUseSimplifiedDylibReExports = true;
 							}
 							return;
 						}
@@ -6293,30 +7092,29 @@ void Options::inferArchAndPlatform()
 		}
 	}
 
-	if ( platforms().empty() )
+	if ( platforms().empty() && (fOutputKind != Options::kObjectFile) )
 		warning("platform not specified");
 
 	if ( fArchitecture == 0 )
 		warning("-arch not specified");
 }
 
-
-
-void Options::checkForClassic(int argc, const char* argv[])
+void Options::expandResponseFiles(int& argc, const char**& argv)
 {
-	// scan options
-	bool archFound = false;
-	bool staticFound = false;
-	bool dtraceFound = false;
-	bool kextFound = false;
-	bool rFound = false;
-	bool creatingMachKernel = false;
-	bool newLinker = false;
-	
+	int newargc = argc;
+	char** newargv = (char**)argv;
+	if (0 == ExpandResponseFiles(&newargc, &newargv)) {
+		argc = newargc;
+		argv = (const char**)newargv;
+	}
+}
+
+
+void Options::setupCrashReportInfo(int argc, const char* argv[])
+{
+#if HAVE_CRASHREPORTER_HEADER // ld64-port
 	// build command line buffer in case ld crashes
-#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 1070 && HAVE_CRASHREPORTER_HEADER // ld64-port: added && HAVE_CRASHREPORTER_HEADER
 	CRSetCrashLogMessage(crashreporterBuffer);
-#endif
 	const char* srcRoot = getenv("SRCROOT");
 	if ( srcRoot != NULL ) {
 		strlcpy(crashreporterBuffer, "SRCROOT=", crashreporterBufferSize);
@@ -6332,97 +7130,8 @@ void Options::checkForClassic(int argc, const char* argv[])
 		strlcat(crashreporterBuffer, argv[i], crashreporterBufferSize);
 		strlcat(crashreporterBuffer, " ", crashreporterBufferSize);
 	}
-
-	for(int i=0; i < argc; ++i) {
-		const char* arg = argv[i];
-		if ( arg[0] == '-' ) {
-			if ( strcmp(arg, "-arch") == 0 ) {
-				parseArch(argv[++i]);
-				archFound = true;
-			}
-			else if ( strcmp(arg, "-static") == 0 ) {
-				staticFound = true;
-			}
-			else if ( strcmp(arg, "-kext") == 0 ) {
-				kextFound = true;
-			}
-			else if ( strcmp(arg, "-dtrace") == 0 ) {
-				dtraceFound = true;
-			}
-			else if ( strcmp(arg, "-r") == 0 ) {
-				rFound = true;
-			}
-			else if ( strcmp(arg, "-new_linker") == 0 ) {
-				newLinker = true;
-			}
-			else if ( strcmp(arg, "-classic_linker") == 0 ) {
-				// ld_classic does not understand this option, so remove it
-				for(int j=i; j < argc; ++j)
-					argv[j] = argv[j+1];
-				warning("using ld_classic");
-				this->gotoClassicLinker(argc-1, argv);
-			}
-			else if ( strcmp(arg, "-o") == 0 ) {
-				const char* outfile = argv[++i];
-				if ( (outfile != NULL) && (strstr(outfile, "/mach_kernel") != NULL) )
-					creatingMachKernel = true;
-			}
-		}
-	}
+#endif
 }
-
-void Options::gotoClassicLinker(int argc, const char* argv[])
-{
-	argv[0] = PROGRAM_PREFIX "ld_classic"; // ld64-port: added PROGRAM_PREFIX
-	// ld_classic does not support -iphoneos_version_min, so change
-	for(int j=0; j < argc; ++j) {
-		if ( (strcmp(argv[j], "-iphoneos_version_min") == 0) || (strcmp(argv[j], "-ios_version_min") == 0) ) {
-			argv[j] = "-macosx_version_min";
-			if ( j < argc-1 )
-				argv[j+1] = "10.5";
-			break;
-		}
-	}
-	// ld classic does not understand -kext (change to -static -r)
-	for(int j=0; j < argc; ++j) {
-		if ( strcmp(argv[j], "-kext") == 0) 
-			argv[j] = "-r";
-		else if ( strcmp(argv[j], "-dynamic") == 0) 
-			argv[j] = "-static";
-	}
-	// ld classic does not understand -demangle 
-	for(int j=0; j < argc; ++j) {
-		if ( strcmp(argv[j], "-demangle") == 0) 
-			argv[j] = "-noprebind";
-	}
-	// in -v mode, print command line passed to ld_classic
-	for(int i=0; i < argc; ++i) {
-		if ( strcmp(argv[i], "-v") == 0 ) {
-			for(int j=0; j < argc; ++j)
-				printf("%s ", argv[j]);
-			printf("\n");
-			break;
-		}
-	}
-	char rawPath[PATH_MAX];
-	char path[PATH_MAX];
-	uint32_t bufSize = PATH_MAX;
-	if ( _NSGetExecutablePath(rawPath, &bufSize) != -1 ) {
-		if ( realpath(rawPath, path) != NULL ) {
-			char* lastSlash = strrchr(path, '/');
-			if ( lastSlash != NULL ) {
-				strcpy(lastSlash+1, "ld_classic");
-				argv[0] = path;
-				execvp(path, (char**)argv);
-			}
-		}
-	}
-	// in case of error in above, try searching for ld_classic via PATH
-	execvp(argv[0], (char**)argv);
-	fprintf(stderr, "can't exec ld_classic\n");
-	exit(1);
-}
-
 
 // Note, returned string buffer is own by this function.
 // It should not be freed
@@ -6434,35 +7143,7 @@ const char* Options::demangleSymbol(const char* sym) const
 	if ( !fDemangle )
 		return sym;
 
-	static size_t size = 1024;
-	static char* buff = (char*)malloc(size);
-
-#if DEMANGLE_SWIFT
-	// only try to demangle symbols that look like Swift symbols
-	if ( strncmp(sym, "_$", 2) == 0 ) {
-		size_t demangledSize = fnd_get_demangled_name(&sym[1], buff, size);
-		if ( demangledSize > size ) {
-			size = demangledSize+2;
-			buff = (char*)realloc(buff, size);
-			demangledSize = fnd_get_demangled_name(&sym[1], buff, size);
-		}
-		if ( demangledSize != 0 )
-			return buff;
-	}
-#endif
-
-	// only try to demangle symbols that look like C++ symbols
-	if ( strncmp(sym, "__Z", 3) != 0 )
-		return sym;
-
-	int status;
-	char* result = abi::__cxa_demangle(&sym[1], buff, &size, &status); 
-	if ( result != NULL ) {
-		// if demangling successful, keep buffer for next demangle
-		buff = result;
-		return buff;
-	}
-	return sym;
+	return ::demangleSymbol(sym);
 }
 
 
@@ -6480,28 +7161,28 @@ void Options::writeDependencyInfo() const
 	});
 
 	// one time open() of -dependency_info file
-	int fd = open(this->dependencyInfoPath(), O_WRONLY | O_TRUNC | O_CREAT, 0666);
-	if ( fd == -1 )
+	FILE *file = fopen(this->dependencyInfoPath(), "w");
+	if ( file == nullptr )
 		throwf("Could not open or create -dependency_info file: %s", this->dependencyInfoPath());
 
 	// write header
 	uint8_t version = depLinkerVersion;
-	if ( write(fd, &version, 1) == -1 )
+	if ( fwrite(&version, 1, 1, file) != 1 )
 		throwf("write() to -dependency_info failed, errno=%d", errno);
-	extern const char ldVersionString[];
-	if ( write(fd, ldVersionString, strlen(ldVersionString)+1) == -1 )
+	extern const char ld_classicVersionString[];
+	if ( fwrite(ld_classicVersionString, strlen(ld_classicVersionString)+1, 1, file) != 1 )
 		throwf("write() to -dependency_info failed, errno=%d", errno);
 
 	// write each dependency
 	for (const auto& entry: fDependencies) {
 		//printf("%d %s\n", entry.opcode, entry.path.c_str());
-		if ( write(fd, &entry.opcode, 1) == -1 )
+		if ( fwrite(&entry.opcode, 1, 1, file) != 1 )
 			throwf("write() to -dependency_info failed, errno=%d", errno);
-		if ( write(fd, entry.path.c_str(), entry.path.size()+1) == -1 )
+		if ( fwrite(entry.path.c_str(), entry.path.size()+1, 1, file) != 1 )
 			throwf("write() to -dependency_info failed, errno=%d", errno);
 	}
 
-	::close(fd);
+	fclose(file);
 }
 
 
@@ -6551,9 +7232,17 @@ void Options::writeToTraceFile(const char* buffer, size_t len) const
 
 uint64_t Options::machHeaderVmAddr() const
 {
-	if ( fOutputKind == Options::kDynamicExecutable )
-		return fBaseAddress + fZeroPageSize;
+	if ( uint64_t customTextAddr = customSegmentAddress("__TEXT") )
+		return customTextAddr;
 
-	return fBaseAddress;
+	return fBaseAddress + fZeroPageSize;
 }
 
+bool Options::fromSDK(const char* path) const
+{
+	for (const char* sdkPath : fSDKPaths) {
+		if ( strncmp(path, sdkPath, strlen(sdkPath)) == 0 )
+			return true;
+	}
+	return false;
+}

@@ -130,12 +130,11 @@ void env(char **p, const char *name, char *fallback)
 
 int main(int argc, char *argv[])
 {
-    char **args = alloca(sizeof(char*) * (argc+12));
+    char **args = alloca(sizeof(char*) * (argc+50));
     int i, j;
 
     char execpath[PATH_MAX+1];
     char sdkpath[PATH_MAX+1];
-    char codesign_allocate[64];
     char osvermin[64];
 
     char *compiler;
@@ -148,12 +147,6 @@ int main(int argc, char *argv[])
     target_info(argv, &target, &compiler);
     if (!get_executable_path(execpath, sizeof(execpath))) abort();
     snprintf(sdkpath, sizeof(sdkpath) - 1, "%s/../SDK/" SDK_DIR, execpath);
-
-    snprintf(codesign_allocate, sizeof(codesign_allocate),
-             "%s-codesign_allocate", target);
-
-    setenv("CODESIGN_ALLOCATE", codesign_allocate, 1);
-    setenv("IOS_FAKE_CODE_SIGN", "1", 1);
 
     env(&sdk, "IOS_SDK_SYSROOT", sdkpath);
     env(&cpu, "IOS_TARGET_CPU", TARGET_CPU);
@@ -187,7 +180,9 @@ int main(int argc, char *argv[])
     }
 
     args[i++] = osvermin;
-    args[i++] = "-mlinker-version=450.3";
+    args[i++] = "-mlinker-version=957.1";
+    args[i++] = "-Wl,-adhoc_codesign";
+    args[i++] = "-Wno-unused-command-line-argument";
 
     for (j = 1; j < argc; ++i, ++j)
         args[i] = argv[j];

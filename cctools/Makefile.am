@@ -1,8 +1,4 @@
-if ISDARWIN
-SUBDIRS=libstuff libmacho ar as misc otool efitools ld64 man
-else
-SUBDIRS=libobjc2 libstuff libmacho ar as misc otool efitools ld64 man
-endif
+SUBDIRS=libstuff libmacho ar misc as otool efitools ld64 man
 
 ACLOCAL_AMFLAGS = -I m4
 

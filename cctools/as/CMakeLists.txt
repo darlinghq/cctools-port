@@ -25,7 +25,7 @@ add_compile_definitions(
 	__LITTLE_ENDIAN__
 	PROGRAM_PREFIX="${APPLE_TARGET_TRIPLET_PRIMARY}-"
 	PACKAGE_NAME="cctools-darling"
-	PACKAGE_VERSION="949.0.1"
+	PACKAGE_VERSION="1035.1.102"
 	__STDC_LIMIT_MACROS=1
 	__STDC_CONSTANT_MACROS=1
 	STDC_HEADERS=1
@@ -111,6 +111,7 @@ set(AS_SOURCES
 	../libstuff/best_arch.c
 	../libstuff/allocate.c
 	../libstuff/fatals.c
+	../libstuff/diagnostics.c
 )
 
 if (NOT CCTOOLS_EMULATED_HOST_ARM)

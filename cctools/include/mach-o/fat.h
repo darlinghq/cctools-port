@@ -43,12 +43,12 @@
  */
 #include <stdint.h>
 
-#ifdef __APPLE__
-	#include <mach/machine.h>
-	#include <architecture/byte_order.h>
-#else
-	typedef int cpu_type_t;
-	typedef int cpu_subtype_t;
+#if __has_include(<mach/machine.h>)
+#include <mach/machine.h>
+#endif
+
+#if __has_include(<architecture/byte_order.h>)
+#include <architecture/byte_order.h>
 #endif
 
 #define FAT_MAGIC	0xcafebabe
@@ -60,8 +60,8 @@ struct fat_header {
 };
 
 struct fat_arch {
-	cpu_type_t	cputype;	/* cpu specifier (int) */
-	cpu_subtype_t	cpusubtype;	/* machine specifier (int) */
+	int32_t		cputype;	/* cpu specifier (int) */
+	int32_t		cpusubtype;	/* machine specifier (int) */
 	uint32_t	offset;		/* file offset to this object file */
 	uint32_t	size;		/* size of this object file */
 	uint32_t	align;		/* alignment as a power of 2 */
@@ -78,8 +78,8 @@ struct fat_arch {
 #define FAT_CIGAM_64	0xbfbafeca	/* NXSwapLong(FAT_MAGIC_64) */
 
 struct fat_arch_64 {
-	cpu_type_t	cputype;	/* cpu specifier (int) */
-	cpu_subtype_t	cpusubtype;	/* machine specifier (int) */
+	int32_t		cputype;	/* cpu specifier (int) */
+	int32_t		cpusubtype;	/* machine specifier (int) */
 	uint64_t	offset;		/* file offset to this object file */
 	uint64_t	size;		/* size of this object file */
 	uint32_t	align;		/* alignment as a power of 2 */
